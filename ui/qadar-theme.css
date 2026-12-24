@@ -1,0 +1,42 @@
+/*
+ * Qadar 浅色视图环境色（brandPatches 经 main.tsx 在 index.css 之后引入，
+ * cascade 顺序保证覆盖 variables.css 的同名 token；上游 variables.css
+ * 明约 consumer 可经 cascade override 定制）。
+ *
+ * 渐变取样品牌参考图：冰白底、右上/左下天蓝光晕、右下紫粉角。
+ * alpha 保持低值，页底文字对比度不受影响；light-dark() 使深色模式
+ * 仍是纯平底（--canvas-decoration 为上游 .app-canvas 的装饰接缝）。
+ */
+:root {
+  --bg-sidebar: light-dark(#E4EDF8, #050B14);
+  --bg-base: light-dark(#EEF4FC, #050B14);
+  --bg-surface: light-dark(#FAFCFF, #0E1A2C);
+  --bg-elevated: light-dark(#E8F0FA, #142238);
+  --bg-well: light-dark(#EFF5FC, #0A1626);
+  --bg-hover: light-dark(#DCE8F6, #1F2F4A);
+  --qadar-canvas-light:
+    radial-gradient(42% 55% at 85% 8%, rgba(74, 163, 240, 0.24), transparent 70%),
+    radial-gradient(55% 65% at 28% 90%, rgba(46, 143, 230, 0.28), transparent 72%),
+    radial-gradient(38% 48% at 74% 88%, rgba(143, 123, 242, 0.18), transparent 70%),
+    radial-gradient(30% 42% at 97% 97%, rgba(247, 203, 217, 0.34), transparent 72%);
+  --canvas-decoration: light-dark(var(--qadar-canvas-light), none);
+}
+
+/*
+ * 拓扑图连线标签：去掉 React Flow 默认白底矩形
+ * （--xy-edge-label-background-color-default: #ffffff，浅色下尤突），
+ * 改主题次级文字色 + 页底色描边光晕（paint-order: stroke），
+ * 文字压线仍清晰，浅/深色都不再有白块。
+ * 作用域 topology-react-flow 由 patches.ts 加在拓扑 ReactFlow 上；
+ * Live Traffic（TrafficGraph）自带 inline 深色底/浅色字，不受影响。
+ */
+.topology-react-flow .react-flow__edge-textbg {
+  display: none;
+}
+.topology-react-flow .react-flow__edge-text {
+  fill: var(--text-secondary);
+  paint-order: stroke;
+  stroke: var(--bg-base);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}

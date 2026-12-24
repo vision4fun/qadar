@@ -1,0 +1,12 @@
+{
+  "name": "radar-gateway-overlay",
+  "private": true,
+  "type": "module",
+  "description": "Multi-cluster gateway overlay for Radar: all custom code lives here; radar/ stays pristine upstream (submodule).",
+  "scripts": {
+    "build": "./build.sh",
+    "build:zh": "./build-zh.sh",
+    "test:go": "mkdir -p radar/cmd/multicluster && cd radar && go test -vet=off -overlay ../overlay.json ./cmd/multicluster",
+    "test:ui": "cd radar/web && npx vitest run --config ../../ui/vitest.config.gateway.ts"
+  }
+}

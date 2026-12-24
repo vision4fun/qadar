@@ -1,0 +1,6 @@
+# 构建产物（./build.sh 生成）
+bin/
+overlay.json
+node_modules
+
+.DS_Store

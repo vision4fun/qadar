@@ -1,0 +1,14 @@
+{
+  "extends": "../radar/web/tsconfig.json",
+  "compilerOptions": {
+    "incremental": false,
+    "paths": {
+      "@gw/*": ["./*"],
+      "@radar-web/*": ["../radar/web/src/*"],
+      "@/*": ["../radar/web/src/*"],
+      "@skyhook-io/k8s-ui": ["../radar/packages/k8s-ui/src/index.ts"],
+      "@skyhook-io/k8s-ui/*": ["../radar/packages/k8s-ui/src/*"]
+    }
+  },
+  "include": ["./*.tsx", "./patches.ts", "./canaryTopology.ts", "./hostGrouping.ts"]
+}

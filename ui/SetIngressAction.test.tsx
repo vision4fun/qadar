@@ -1,0 +1,412 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import yaml from 'yaml'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { SetIngressAction } from './SetIngressAction'
+
+vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+
+// The shared review dialog and the list queries are upstream wiring: stub them
+// and capture what the guided flow hands over.
+const state = vi.hoisted(() => ({ services: [] as any[], ingresses: [] as any[], deployments: [] as any[] }))
+const editor: { props: any } = { props: null }
+vi.mock('@radar-web/api/client', () => ({
+  useResources: (kind: string) => ({
+    data: kind === 'services' ? state.services
+      : kind === 'ingresses' ? state.ingresses
+        : kind === 'deployments' ? state.deployments
+          : kind === 'ingressclasses' ? [{ metadata: { name: 'nginx' } }, { metadata: { name: 'alb' } }]
+            : [{ metadata: { name: 'app-tls' } }],
+    isError: false,
+  }),
+}))
+vi.mock('@radar-web/context/ConnectionContext', () => ({
+  useConnection: () => ({ connection: { context: 'demo' } }),
+}))
+vi.mock('@radar-web/components/shared/CreateResourceDialog', () => ({
+  CreateResourceDialog: (props: any) => {
+    editor.props = props
+    return <pre data-testid="yaml-editor">{props.initialYaml}</pre>
+  },
+}))
+
+const workload = {
+  metadata: { name: 'nginx', namespace: 'prod' },
+  spec: {
+    template: {
+      metadata: { labels: { app: 'nginx' } },
+      spec: { containers: [{ name: 'nginx', image: 'nginx:1.25', ports: [{ name: 'http', containerPort: 80, protocol: 'TCP' }] }] },
+    },
+  },
+}
+const workloadService = {
+  metadata: { name: 'nginx-svc', namespace: 'prod' },
+  spec: { selector: { app: 'nginx' }, ports: [{ name: 'http', port: 80, targetPort: 80, protocol: 'TCP' }] },
+}
+
+let container: HTMLDivElement
+let root: ReturnType<typeof createRoot>
+let opened: { kind: string; namespace: string; name: string; group?: string }[]
+
+beforeEach(() => {
+  editor.props = null
+  state.services = [workloadService]
+  state.ingresses = []
+  state.deployments = []
+  opened = []
+  container = document.createElement('div')
+  document.body.appendChild(container)
+  root = createRoot(container)
+})
+
+afterEach(async () => {
+  await act(async () => root.unmount())
+  container.remove()
+})
+
+async function render(data: any = workload) {
+  await act(async () => {
+    root.render(<SetIngressAction data={data} namespace="prod" name="nginx" onOpenResource={(r) => opened.push(r)} />)
+  })
+}
+
+async function openDialog(data: any = workload) {
+  await render(data)
+  await act(async () => (container.querySelector('[aria-label="Set Ingress"]') as HTMLButtonElement).click())
+}
+
+// Dialogs portal to document.body, so queries go there, not to the container.
+function button(label: string): HTMLButtonElement | undefined {
+  return [...document.body.querySelectorAll('button')].find((b) => b.textContent?.trim() === label) as HTMLButtonElement | undefined
+}
+
+async function click(label: string) {
+  const el = button(label)
+  if (!el) throw new Error(`button not found: ${label}`)
+  await act(async () => el.click())
+}
+
+function input(id: string): HTMLInputElement {
+  const el = document.getElementById(id)
+  if (!el) throw new Error(`input not found: ${id}`)
+  return el as HTMLInputElement
+}
+
+async function type(id: string, value: string) {
+  const el = input(id)
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(el, value)
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
+function control(label: string): HTMLInputElement | HTMLSelectElement {
+  const wrapper = [...document.body.querySelectorAll('label')].find((l) => l.textContent?.trim() === label)
+  const el = wrapper?.querySelector('input, select')
+  if (!el) throw new Error(`field not found: ${label}`)
+  return el as HTMLInputElement
+}
+
+async function check(label: string) {
+  await act(async () => (control(label) as HTMLInputElement).click())
+}
+
+function ariaControl(label: string): HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement {
+  const el = document.body.querySelector(`[aria-label="${label}"]`)
+  if (!el) throw new Error(`aria control not found: ${label}`)
+  return el as HTMLInputElement
+}
+
+async function setAria(label: string, value: string) {
+  const el = ariaControl(label)
+  await act(async () => {
+    const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype
+      : el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
+    Object.getOwnPropertyDescriptor(proto, 'value')?.set?.call(el, value)
+    el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }))
+  })
+}
+
+// 可检索选择器：聚焦展开面板，输入短键名过滤后点选目标项。
+async function addAnnotation(key: string) {
+  await act(async () => input('gw-alb-annotation-search').focus())
+  await type('gw-alb-annotation-search', key.replace('alb.ingress.kubernetes.io/', ''))
+  const item = document.body.querySelector(`[data-annotation="${key}"]`) as HTMLButtonElement | null
+  if (!item) throw new Error(`annotation option not found: ${key}`)
+  await act(async () => item.click())
+}
+
+describe('SetIngressAction', () => {
+  it('shows the entry only for workloads with a pod template', async () => {
+    await render({ metadata: { name: 'nginx', namespace: 'prod' } })
+    expect(container.querySelector('[aria-label="Set Ingress"]')).toBeNull()
+    await act(async () => root.unmount())
+    root = createRoot(container)
+    await render()
+    expect(container.querySelector('[aria-label="Set Ingress"]')).toBeTruthy()
+  })
+
+  it('resolves workloadRef Rollouts to the referenced Deployment', async () => {
+    const rollout = {
+      apiVersion: 'argoproj.io/v1alpha1', kind: 'Rollout',
+      metadata: { name: 'nginx-rollout', namespace: 'prod' },
+      spec: { workloadRef: { apiVersion: 'apps/v1', kind: 'Deployment', name: 'nginx' } },
+    }
+    await render(rollout)
+    expect(container.querySelector('[aria-label="Set Ingress"]')).toBeNull()
+    state.deployments = [{ ...workload, apiVersion: 'apps/v1', kind: 'Deployment' }]
+    await openDialog(rollout)
+    expect(document.body.textContent).toContain('The Rollout references a Deployment (workloadRef) — this action applies to that Deployment.')
+    expect(input('gw-set-ingress-name').value).toBe('nginx-ingress')
+    expect((ariaControl('Backend service 1-1') as HTMLSelectElement).value).toBe('nginx-svc')
+  })
+
+  it('pre-fills the backend from the workload Service and creates in strict mode', async () => {
+    await openDialog()
+    expect(input('gw-set-ingress-name').value).toBe('nginx-ingress')
+    expect(input('gw-set-ingress-class').value).toBe('alb')
+    expect((ariaControl('Backend service 1-1') as HTMLSelectElement).value).toBe('nginx-svc')
+    expect((ariaControl('Backend port 1-1') as HTMLInputElement).value).toBe('80')
+    expect((ariaControl('Rule path 1-1') as HTMLInputElement).value).toBe('/')
+    await click('Review manifest')
+    expect(editor.props.initialMode).toBe('create')
+    expect(editor.props.lockMode).toBe(true)
+    const manifest = yaml.parse(editor.props.initialYaml)
+    expect(manifest.apiVersion).toBe('networking.k8s.io/v1')
+    expect(manifest.kind).toBe('Ingress')
+    expect(manifest.metadata).toEqual({ name: 'nginx-ingress', namespace: 'prod' })
+    expect(manifest.spec.ingressClassName).toBe('alb')
+    expect(manifest.spec.rules).toEqual([{
+      http: { paths: [{ path: '/', pathType: 'Prefix', backend: { service: { name: 'nginx-svc', port: { number: 80 } } } }] },
+    }])
+    expect(manifest.spec.tls).toBeUndefined()
+  })
+
+  it('gateway presets drive the Ingress Class and rules carry host, pathType and named ports', async () => {
+    await openDialog()
+    await click('ALB Ingress')
+    expect(input('gw-set-ingress-class').value).toBe('alb')
+    await click('Add rule')
+    await type('gw-set-ingress-host-2', 'api.example.com')
+    await setAria('Backend service 2-1', 'nginx-svc')
+    await setAria('Path type 2-1', 'Exact')
+    await setAria('Backend port 2-1', 'http')
+    await click('Review manifest')
+    const manifest = yaml.parse(editor.props.initialYaml)
+    expect(manifest.spec.ingressClassName).toBe('alb')
+    expect(manifest.spec.rules[1]).toEqual({
+      host: 'api.example.com',
+      http: { paths: [{ path: '/', pathType: 'Exact', backend: { service: { name: 'nginx-svc', port: { name: 'http' } } } }] },
+    })
+  })
+
+  it('advanced configuration adds catalog ALB annotations on demand with defaults', async () => {
+    await openDialog()
+    // 默认网关即 ALB，高级配置分区打开弹窗即可见。
+    expect(document.getElementById('gw-alb-annotation-search')).toBeTruthy()
+    // 展开选择器即可看到每条注解的用途说明。
+    await act(async () => input('gw-alb-annotation-search').focus())
+    const item = document.body.querySelector('[data-annotation="alb.ingress.kubernetes.io/healthcheck-enabled"]')
+    expect(item?.textContent).toContain('Enable health checks for the backend server group.')
+    await addAnnotation('alb.ingress.kubernetes.io/healthcheck-enabled')
+    expect((ariaControl('Annotation value 1') as HTMLSelectElement).value).toBe('false')
+    expect(document.body.textContent).toContain('Default: false')
+    expect(document.body.textContent).toContain('Enable health checks for the backend server group.')
+    await setAria('Annotation value 1', 'true')
+    await addAnnotation('alb.ingress.kubernetes.io/backend-scheduler')
+    await setAria('Annotation value 2', 'sch')
+    await click('Review manifest')
+    expect(yaml.parse(editor.props.initialYaml).metadata.annotations).toEqual({
+      'alb.ingress.kubernetes.io/healthcheck-enabled': 'true',
+      'alb.ingress.kubernetes.io/backend-scheduler': 'sch',
+    })
+  })
+
+  it('validates advanced annotation values and allows custom combo input', async () => {
+    await openDialog()
+    await click('ALB Ingress')
+    await addAnnotation('alb.ingress.kubernetes.io/order')
+    expect((ariaControl('Annotation value 1') as HTMLInputElement).value).toBe('10')
+    expect(document.body.textContent).toContain('Range: 1–1000')
+    await setAria('Annotation value 1', '2000')
+    expect(button('Review manifest')).toBeUndefined()
+    expect(document.body.textContent).toContain('must be between 1 and 1000.')
+    await setAria('Annotation value 1', '5')
+    await addAnnotation('alb.ingress.kubernetes.io/listen-ports')
+    await setAria('Annotation value 2', 'not json')
+    expect(document.body.textContent).toContain('enter a valid JSON value.')
+    await setAria('Annotation value 2', '[{"HTTP": 8080}]')
+    expect(button('Review manifest')).toBeTruthy()
+    await click('Review manifest')
+    const annotations = yaml.parse(editor.props.initialYaml).metadata.annotations
+    expect(annotations['alb.ingress.kubernetes.io/order']).toBe('5')
+    expect(annotations['alb.ingress.kubernetes.io/listen-ports']).toBe('[{"HTTP": 8080}]')
+  })
+
+  it('parametrized annotations resolve the backend service into the key', async () => {
+    await openDialog()
+    await click('ALB Ingress')
+    await addAnnotation('alb.ingress.kubernetes.io/rule-direction.{svcName}')
+    expect((ariaControl('Annotation service 1') as HTMLInputElement).value).toBe('nginx-svc')
+    expect((ariaControl('Annotation value 1') as HTMLSelectElement).value).toBe('Request')
+    await click('Review manifest')
+    expect(yaml.parse(editor.props.initialYaml).metadata.annotations).toEqual({
+      'alb.ingress.kubernetes.io/rule-direction.nginx-svc': 'Request',
+    })
+  })
+
+  it('splits existing ALB annotations into advanced rows and keeps unknown ones free-form', async () => {
+    state.ingresses = [{
+      metadata: {
+        name: 'nginx-ing', namespace: 'prod',
+        annotations: {
+          'alb.ingress.kubernetes.io/healthcheck-enabled': 'true',
+          'alb.ingress.kubernetes.io/conditions.tea-svc': '[{"type": "Path"}]',
+          'custom.example.com/note': 'keep',
+        },
+      },
+      spec: {
+        ingressClassName: 'alb',
+        rules: [{ http: { paths: [{ path: '/', pathType: 'Prefix', backend: { service: { name: 'nginx-svc', port: { number: 80 } } } }] } }],
+      },
+    }]
+    await openDialog()
+    expect((ariaControl('Annotation value 1') as HTMLSelectElement).value).toBe('true')
+    expect((ariaControl('Annotation service 2') as HTMLInputElement).value).toBe('tea-svc')
+    expect((ariaControl('Annotation value 2') as HTMLTextAreaElement).value).toBe('[{"type": "Path"}]')
+    expect((ariaControl('annotation key 1') as HTMLInputElement).value).toBe('custom.example.com/note')
+    await click('Review manifest')
+    expect(yaml.parse(editor.props.initialYaml).metadata.annotations).toEqual({
+      'alb.ingress.kubernetes.io/healthcheck-enabled': 'true',
+      'alb.ingress.kubernetes.io/conditions.tea-svc': '[{"type": "Path"}]',
+      'custom.example.com/note': 'keep',
+    })
+  })
+
+  it('rejects duplicate keys across advanced and free-form annotations', async () => {
+    await openDialog()
+    await click('ALB Ingress')
+    await addAnnotation('alb.ingress.kubernetes.io/order')
+    await click('Add')
+    await setAria('annotation key 1', 'alb.ingress.kubernetes.io/order')
+    await setAria('annotation value 1', '20')
+    expect(button('Review manifest')).toBeUndefined()
+    expect(document.body.textContent).toContain('duplicate key.')
+  })
+
+  it('filters the annotation picker by both key and description', async () => {
+    await openDialog()
+    await click('ALB Ingress')
+    await act(async () => input('gw-alb-annotation-search').focus())
+    // 键名命中：cookie 同时命中 cookie 与 canary-by-cookie，无关项被过滤。
+    await type('gw-alb-annotation-search', 'cookie')
+    expect(document.body.querySelector('[data-annotation="alb.ingress.kubernetes.io/cookie"]')).toBeTruthy()
+    expect(document.body.querySelector('[data-annotation="alb.ingress.kubernetes.io/canary-by-cookie"]')).toBeTruthy()
+    expect(document.body.querySelector('[data-annotation="alb.ingress.kubernetes.io/order"]')).toBeNull()
+    // 说明命中：搜描述词而非键名。
+    await type('gw-alb-annotation-search', 'load balancing algorithm')
+    expect(document.body.querySelector('[data-annotation="alb.ingress.kubernetes.io/backend-scheduler"]')).toBeTruthy()
+    expect(document.body.querySelector('[data-annotation="alb.ingress.kubernetes.io/cookie"]')).toBeNull()
+    // 中文界面下词典译文参与匹配，支持中文搜说明。
+    ;(window as unknown as Record<string, unknown>).__RADAR_ZH_DICT = { 'Health check path.': '健康检查路径。' }
+    await type('gw-alb-annotation-search', '健康检查路径')
+    expect(document.body.querySelector('[data-annotation="alb.ingress.kubernetes.io/healthcheck-path"]')).toBeTruthy()
+    delete (window as unknown as Record<string, unknown>).__RADAR_ZH_DICT
+    // 无匹配空态；回车直接添加当前首项。
+    await type('gw-alb-annotation-search', 'zzz-none')
+    expect(document.body.textContent).toContain('No matching annotations.')
+    await type('gw-alb-annotation-search', 'ssl-redirect')
+    await act(async () => input('gw-alb-annotation-search').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+    expect((ariaControl('Annotation value 1') as HTMLSelectElement).value).toBe('false')
+  })
+
+  it('TLS entries map hosts lines and secret names into spec.tls', async () => {
+    await openDialog()
+    await check('Enable TLS (HTTPS)')
+    await setAria('TLS hosts 1', 'app.example.com\nwww.example.com')
+    await type('gw-set-ingress-secret-1', 'app-tls')
+    await click('Review manifest')
+    expect(yaml.parse(editor.props.initialYaml).spec.tls).toEqual([
+      { hosts: ['app.example.com', 'www.example.com'], secretName: 'app-tls' },
+    ])
+  })
+
+  it('marks APIG Ingress as TODO, hides Nginx and rejects both classes when typed', async () => {
+    await openDialog()
+    expect(button('Nginx Ingress')).toBeUndefined()
+    const apig = button('APIG Ingress (TODO)')
+    expect(apig?.disabled).toBe(true)
+    await type('gw-set-ingress-class', 'nginx')
+    expect(button('Review manifest')).toBeUndefined()
+    expect(document.body.textContent).toContain('Nginx Ingress is not supported.')
+    await type('gw-set-ingress-class', 'apig')
+    expect(button('Review manifest')).toBeUndefined()
+    expect(document.body.textContent).toContain('APIG Ingress is not supported yet (TODO).')
+    await type('gw-set-ingress-class', 'alb')
+    expect(button('Review manifest')).toBeTruthy()
+  })
+
+  it('gates review on class, path, backend and TLS completeness', async () => {
+    await openDialog()
+    await type('gw-set-ingress-class', '')
+    expect(button('Review manifest')).toBeUndefined()
+    expect(document.body.textContent).toContain('Enter the Ingress Class.')
+    await type('gw-set-ingress-class', 'alb')
+    await setAria('Rule path 1-1', 'bad')
+    expect(document.body.textContent).toContain('path must start with')
+    await setAria('Rule path 1-1', '/')
+    await setAria('Backend service 1-1', '')
+    expect(document.body.textContent).toContain('select the backend service.')
+    await setAria('Backend service 1-1', 'nginx-svc')
+    expect(button('Review manifest')).toBeTruthy()
+    await check('Enable TLS (HTTPS)')
+    expect(button('Review manifest')).toBeUndefined()
+    expect(document.body.textContent).toContain('enter at least one domain.')
+    await setAria('TLS hosts 1', 'app.example.com')
+    expect(document.body.textContent).toContain('enter the secret name.')
+    await type('gw-set-ingress-secret-1', 'app-tls')
+    expect(button('Review manifest')).toBeTruthy()
+  })
+
+  it('pre-fills an existing Ingress routing to the workload Service and updates via apply', async () => {
+    state.ingresses = [{
+      metadata: { name: 'nginx-ing', namespace: 'prod' },
+      spec: {
+        ingressClassName: 'alb',
+        rules: [{ host: 'app.example.com', http: { paths: [{ path: '/', pathType: 'Prefix', backend: { service: { name: 'nginx-svc', port: { number: 80 } } } }] } }],
+        tls: [{ hosts: ['app.example.com'], secretName: 'app-tls' }],
+      },
+    }]
+    await openDialog()
+    expect(input('gw-set-ingress-name').value).toBe('nginx-ing')
+    expect(input('gw-set-ingress-class').value).toBe('alb')
+    expect(input('gw-set-ingress-host-1').value).toBe('app.example.com')
+    expect((control('Enable TLS (HTTPS)') as HTMLInputElement).checked).toBe(true)
+    expect(input('gw-set-ingress-secret-1').value).toBe('app-tls')
+    await click('Review manifest')
+    expect(editor.props.initialMode).toBe('apply')
+    expect(editor.props.lockMode).toBe(false)
+    const manifest = yaml.parse(editor.props.initialYaml)
+    expect(manifest.spec.ingressClassName).toBe('alb')
+    expect(manifest.spec.tls).toEqual([{ hosts: ['app.example.com'], secretName: 'app-tls' }])
+  })
+
+  it('keeps an edited YAML draft when returning to setup unchanged', async () => {
+    await openDialog()
+    await click('Review manifest')
+    const edited = `${editor.props.initialYaml}# hand-edited\n`
+    await act(async () => editor.props.onBack(edited))
+    expect(document.body.textContent).toContain('TLS configuration')
+    await click('Review manifest')
+    expect(editor.props.initialYaml).toBe(edited)
+  })
+
+  it('opens the written Ingress through the host callback', async () => {
+    await openDialog()
+    await click('Review manifest')
+    await act(async () => editor.props.onCreated({ kind: 'Ingress', namespace: 'prod', name: 'nginx-ingress', created: true }))
+    expect(opened).toEqual([{ kind: 'ingresses', namespace: 'prod', name: 'nginx-ingress', group: 'networking.k8s.io' }])
+    expect(document.body.textContent).not.toContain('TLS configuration')
+  })
+})

@@ -1,0 +1,24 @@
+issuer: http://localhost:5556/dex
+storage:
+  type: memory
+web:
+  http: 0.0.0.0:5556
+oauth2:
+  skipApprovalScreen: true
+staticClients:
+  - id: radar
+    secret: radar-secret
+    name: Radar
+    redirectURIs:
+      # 多集群网关唯一 OIDC 回调（根目录 run-gateway.sh 的 PORT，默认 9290）
+      - http://localhost:9290/auth/callback
+      # 单机 Radar 默认端口（radar --auth-mode=oidc --port 9280）
+      - http://localhost:9280/auth/callback
+      # 单机前端热更新开发端口（make watch-frontend 的 Vite dev server）
+      - http://localhost:9273/auth/callback
+enablePasswordDB: true
+staticPasswords:
+  - email: admin@example.com
+    hash: "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W" # password
+    username: admin
+    userID: "1"

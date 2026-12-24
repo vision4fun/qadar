@@ -1,0 +1,175 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { GatewayBulkNodeLabels } from './GatewayBulkNodeLabels'
+
+vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+
+// 门控三要素各自可拨：网关 capability、超管判定、路由 basename。
+let gatewayCapable = true
+let adminFlag = true
+let basename = '/c/alpha'
+vi.mock('@radar-web/contexts/CapabilitiesContext', () => ({
+  useCapabilitiesContext: () => ({ multiClusterGateway: gatewayCapable }),
+}))
+vi.mock('@radar-web/api/config', () => ({ getBasename: () => basename }))
+vi.mock('./GatewayClustersSettings', () => ({
+  useGatewayAdminMe: (enabled: boolean) => (enabled && adminFlag ? { username: 'alice@example.com', admin: true } : undefined),
+}))
+
+let container: HTMLDivElement
+let root: ReturnType<typeof createRoot>
+let client: QueryClient
+let puts: { node: string; labels: Record<string, string | null> }[]
+let failNode = ''
+
+function stubFetch() {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      if (url === '/api/clusters/alpha/node-labels' && method === 'PUT') {
+        const body = JSON.parse(String(init?.body)) as { node: string; labels: Record<string, string | null> }
+        puts.push(body)
+        if (body.node === failNode) return new Response('boom', { status: 502 })
+        return Response.json({ node: body.node, labels: body.labels })
+      }
+      if (url === '/api/clusters/alpha/namespaces' && method === 'GET') {
+        return Response.json({ namespaces: ['team-a'] })
+      }
+      return new Response('unexpected', { status: 500 })
+    }),
+  )
+}
+
+beforeEach(() => {
+  gatewayCapable = true
+  adminFlag = true
+  basename = '/c/alpha'
+  puts = []
+  failNode = ''
+  container = document.createElement('div')
+  document.body.appendChild(container)
+  root = createRoot(container)
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+})
+
+afterEach(async () => {
+  await act(async () => root.unmount())
+  container.remove()
+  client.clear()
+  vi.unstubAllGlobals()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+})
+
+async function render(nodes: string[]) {
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={client}>
+        <GatewayBulkNodeLabels nodes={nodes} />
+      </QueryClientProvider>,
+    )
+  })
+  await tick()
+}
+
+async function tick() {
+  await act(async () => { await new Promise(r => setTimeout(r, 10)) })
+}
+
+function buttonByText(text: string): HTMLButtonElement | undefined {
+  return Array.from(document.body.querySelectorAll('button')).find(b => b.textContent?.trim() === text)
+}
+
+async function click(el: Element) {
+  await act(async () => { (el as HTMLElement).click() })
+  await tick()
+}
+
+function setInputValue(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!
+  setter.call(input, value)
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+}
+
+function setSelectValue(select: HTMLSelectElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value')!.set!
+  setter.call(select, value)
+  select.dispatchEvent(new Event('change', { bubbles: true }))
+}
+
+async function openDialog() {
+  await click(buttonByText('Edit labels')!)
+}
+
+describe('GatewayBulkNodeLabels', () => {
+  it('renders nothing for non-admins and never fetches', async () => {
+    adminFlag = false
+    stubFetch()
+    await render(['node-a'])
+    expect(container.textContent).toBe('')
+  })
+
+  it('disables the button when nothing is selected', async () => {
+    stubFetch()
+    await render([])
+    expect(buttonByText('Edit labels')!.disabled).toBe(true)
+  })
+
+  it('applies the same set/remove patch to every selected node and closes', async () => {
+    stubFetch()
+    await render(['node-a', 'node-b'])
+    await openDialog()
+    expect(document.body.textContent).toContain('Label nodes')
+    expect(document.body.textContent).toContain('nodes selected')
+    // 首行设置 pool=gpu。
+    const keyInputs = document.body.querySelectorAll<HTMLInputElement>('input[aria-label="Label key"]')
+    const valueInputs = document.body.querySelectorAll<HTMLInputElement>('input[aria-label="Label value"]')
+    await act(async () => {
+      setInputValue(keyInputs[0], 'pool')
+      setInputValue(valueInputs[0], 'gpu')
+    })
+    // 追加一行移除 legacy。
+    await click(buttonByText('Add row')!)
+    const keys2 = document.body.querySelectorAll<HTMLInputElement>('input[aria-label="Label key"]')
+    await act(async () => setInputValue(keys2[1], 'legacy'))
+    const selects = document.body.querySelectorAll<HTMLSelectElement>('select[aria-label="Label action"]')
+    await act(async () => setSelectValue(selects[1], 'remove'))
+    await click(buttonByText('Apply')!)
+    expect(puts).toEqual([
+      { node: 'node-a', labels: { pool: 'gpu', legacy: null } },
+      { node: 'node-b', labels: { pool: 'gpu', legacy: null } },
+    ])
+    expect(document.body.textContent).not.toContain('Label nodes')
+  })
+
+  it('keeps the dialog open and reports per-node failures', async () => {
+    failNode = 'node-b'
+    stubFetch()
+    await render(['node-a', 'node-b'])
+    await openDialog()
+    const keyInputs = document.body.querySelectorAll<HTMLInputElement>('input[aria-label="Label key"]')
+    const valueInputs = document.body.querySelectorAll<HTMLInputElement>('input[aria-label="Label value"]')
+    await act(async () => {
+      setInputValue(keyInputs[0], 'pool')
+      setInputValue(valueInputs[0], 'gpu')
+    })
+    await click(buttonByText('Apply')!)
+    expect(puts.length).toBe(2)
+    expect(document.body.textContent).toContain('Some nodes failed:')
+    expect(document.body.textContent).toContain('node-b')
+    expect(document.body.textContent).toContain('boom')
+    expect(document.body.textContent).toContain('Label nodes')
+  })
+
+  it('blocks an empty key row with an inline issue', async () => {
+    stubFetch()
+    await render(['node-a'])
+    await openDialog()
+    expect(document.body.textContent).toContain('Every label needs a key.')
+    expect(buttonByText('Apply')!.disabled).toBe(true)
+    expect(puts.length).toBe(0)
+  })
+})
