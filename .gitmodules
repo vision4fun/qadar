@@ -1,0 +1,3 @@
+[submodule "radar"]
+	path = radar
+	url = https://github.com/skyhook-io/radar.git
