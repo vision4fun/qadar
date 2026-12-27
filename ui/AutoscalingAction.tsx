@@ -219,7 +219,9 @@ function AutoscalingDialog(props: DialogProps) {
       variant="danger"
       isLoading={deleteResource.isPending}
       title={`Delete ${schemeTitle}?`}
-      message="The autoscaler object is deleted from the cluster. The workload keeps its current replicas and is no longer scaled automatically."
+      message={scheme === 'cron'
+        ? 'Radar deletes the CronHPA and automatically clears any leftover ownership of the workload replica field when safe. This does not change the replica count or stop other autoscalers.'
+        : 'The autoscaler object is deleted from the cluster. The workload keeps its current replicas and is no longer scaled automatically.'}
       confirmLabel="Delete"
     >
       <div className="space-y-2">

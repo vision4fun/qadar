@@ -15,7 +15,7 @@
 - **内置 MCP server**：每集群 `/c/<name>/mcp` 经网关认证直达；MCP 接入弹窗内嵌 PAT 管理（创建 / 吊销 / 一键复制 `mcpServers` JSON 配置），Bearer 认证、SHA-256 落库、即时吊销、绝不透传给子进程。
 - **ACK 场景增强**：引导式创建/编辑 Deployment、Set Service / Set Ingress（ALB 全量注解）、ALB 交互式灰度、原地转 Rollout 与反向转换、HPA/CronHPA/AHPA、ACK 混合调度、网络策略、ACR 级联镜像选择与免保存试连、凭据管理、批量节点标签、命名空间配额与 PodSecurity 基线（详见[功能详解](#功能详解)）。
 - **ACK 成本套件零配置接入**：子进程答「无成本源」时，网关自动探测集群的 ACK Cost V2 并映射注入成本视图，无需 AK/SK；CPU/内存权重可在成本页滑块热调。
-- **企业登录与写保护**：钉钉扫码 / 飞书授权免 IdP 直连，部门同名自动授权；生产集群写操作默认二次确认，可升级为双人审批（服务端拦截 + 以审批人身份重放）。
+- **企业登录与写保护**：钉钉扫码 / 飞书授权免 IdP 直连，部门同名自动授权；生产集群写操作默认二次确认，可升级为双人审批（服务端拦截，批准后按申请人的当前权限执行）。
 - **全量汉化与 Qadar 品牌**：约 3000 条词典，运行时递归翻译 + 构建期注入，覆盖上游 UI、全部新增功能与 MCP 工具目录/参数说明；K8s 资源类型名保留英文；自有 logo 与浅色主题，默认隐藏上游社区/推广入口。
 
 ## 架构
@@ -58,7 +58,7 @@
 
 - **纳管**：Settings → Multi-Cluster（仅超管可见）填集群名（小写字母/数字/连字符，成为 `/c/<name>/` 路径）+ 粘贴 kubeconfig + 可选 context，提交即写 PostgreSQL 并拉起子进程；启动失败自动回滚记录，不留半纳管状态。同一表单可一步配好 Prometheus、生产写保护与子进程启动参数。
 - **Prometheus / ARMS 接入**：每集群独立配置地址与 Authorization 头（只写不读，永不回显）；多集群共用一套 Prometheus 时可声明「单集群信任」或 `cluster=<label>` 断言，替代子进程的自动身份匹配（两者互斥；换后端时断言自动失效，需重新声明）。
-- **删除**：两步确认后销毁子进程、删 PG 记录、清理该 context 的 Timeline 事件与状态目录，并级联清理项目/授权行与本网关拥有的 RBAC 绑定。
+- **删除**：先停止子进程，再删除该纳管记录独有的 PostgreSQL Timeline schema 和集群记录；失败保留记录供重试。项目/授权行随记录清理，本网关拥有的 RBAC 绑定与状态目录按卸载流程清理。同名重新纳管从空 Timeline 开始。
 - **重启恢复**：网关重启从 PG 恢复全部集群并拉起子进程；会话密钥也持久化在 PG，重启不掉线。
 - **切换与落地**：顶栏集群切换器替换上游 context 切换器；访问 `/` 直接回到上次访问的集群（`radar_mc_last` cookie，有效期一年），无记录则进第一个有授权的集群；零集群时出网关自带的中文 setup 页，纳管后每秒探活、子进程就绪才跳入；删除当前集群、其他标签页删掉你正在看的集群、整页刷新落到已删集群，均有自动跳转兜底。
 - **子进程运维**：日志不落盘，带 `[child <集群名>]` 前缀并入网关日志流；崩溃由 supervisor 退避自动重启；每集群私有状态目录与隔离 HOME，kubeconfig 以粘贴内容 pin 住（不改源文件）。
@@ -81,7 +81,7 @@
 - **钉钉扫码**：内置钉钉方言直连（钉钉不是标准 OIDC），无需任何 IdP 容器。username 优先企业通讯录邮箱（`org_email` → 通讯录 `email`），通讯录无邮箱或查询失败时回落个人绑定邮箱，两者都空拒绝登录；可选 corpId 限定仅本组织成员可登录（授权页限定 + 回调二次校验）。
 - **飞书授权**：同形内置实现。username 优先企业邮箱 `enterprise_email`、个人邮箱兜底；可选 tenant_key 限定仅本租户成员。
 - **部门 → 项目自动授权**：登录时沿部门祖先链取钉钉「部门编码 code」/ 飞书「自定义部门 ID」，与**已存在的同名项目**匹配，自动成为该项目 readonly 成员。含子部门（映射父部门即覆盖全部子部门）；只匹配已存在项目，不会按部门刷出空项目；登录时快照（调岗/离职/改编码需重新登录才生效）；通讯录链任一步失败即本次零部门 groups（fail-closed），登录本身与手工授权不受影响。
-- **会话与自举**：三种模式签发的会话完全同形（自包含 HMAC cookie，4h 滑动续期），下游授权 / RBAC / PAT 零差异。超管名单为空时第一个登录者自举为超管——上线前建议先用 CLI 预置。
+- **会话与账号停用**：三种模式均使用 HMAC Cookie（4 小时滑动续期，自最近一次成功认证起最长 12 小时）。Cookie 和 PAT 都按网关当前身份与授权校验，不会触发 SSO 同步。不会首登自举；首次安装须用 `admins add` 预置超管。`admins disable/enable <username>` 停用或恢复账号；停用后 Cookie/PAT 的新请求均拒绝，已有长连接不强制断开。
 
 ![我的权限页](docs/images/04-my-access.png)
 
@@ -104,10 +104,10 @@
 
 - **模型**：用户 —(成员, 角色)→ 项目 —(纯 scope 关联)→ namespace；另有用户 → (集群, namespace) 的直接授权。项目是**集群内资源**（主键 `(cluster, name)`），只能关联本集群的 namespace，新纳管集群不继承其他集群的项目与授权。
 - **角色只挂在用户上**：`readonly` → 内置 ClusterRole `view`（可读工作负载/配置，**不可读 Secret**）；`ops` → 内置 `edit`（可读写工作负载/配置/Secret，不可改 RBAC/ResourceQuota）。跨来源（多项目 + 直接授权）取最高档。
-- **执行态落集群 RBAC**：每集群每 namespace 两条固定名 RoleBinding（`radar-multicluster-readonly` → `view`、`-ops` → `edit`），同样带所有权标签保护；子进程照常 impersonate 真实用户做 SAR，审计日志保留真实身份，撤权即时生效。目标 namespace 不存在时自动创建，不会死重试。
+- **执行态落集群 RBAC**：每集群每 namespace 两条固定名 RoleBinding（`radar-multicluster-readonly` → `view`、`-ops` → `edit`），同样带所有权标签保护；子进程照常 impersonate 真实用户做 SAR，审计日志保留真实身份，撤权即时生效。目标 namespace 不存在时自动创建并启用 Pod Security `baseline`，保留更严格的 `restricted`；不合规的现有命名空间不下发新增 `ops`。
 - **三层无状态对账**：启动全量 + 每 5 分钟全量 + 变更/失败后 30 秒快速重试；期望态只以 PG 为准，不依赖进程内状态，集群短暂不可达不阻塞管理操作。
-- **集群可见性**：集群名不保密（登录用户切换器里见全量列表），但**进入按授权拦截**：非超管只能进入有 ≥1 条授权的集群；无授权访问出中文 403 提示页（附全部集群链接、标出可访问项，非死胡同），数据面 API 仍返回纯 JSON 403。集群级资源（Nodes/PV/Namespace 对象本身）对非超管不可见。
-- **SSO groups 同步**：约定 `radar:<cluster>:<project>[:ops]`（前缀可配），登录即注册用户、项目不存在且集群已纳管时自动创建；每次会话校验对账 `source='sso'` 成员行，**手工授予永远优先**；未纳管集群的组直接忽略。
+- **集群可见性**：集群名不保密（登录用户切换器里见全量列表），但**进入按授权拦截**：非超管只能进入有 ≥1 条授权的集群；无授权访问出中文 403 提示页（附全部集群链接、标出可访问项，非死胡同），数据面 API 仍返回纯 JSON 403。网关不向普通用户授予集群级 Node 或 Node 指标读取权限；租户 Nodes 页面仅列出标签 `namespace` 与当前授权精确匹配的节点名、归属、就绪与可调度状态。原生 Nodes 与标签管理保留给超管。
+- **SSO groups 同步**：约定 `radar:<cluster>:<project>[:ops]`（前缀可配），登录即注册用户、项目不存在且集群已纳管时自动创建；只在经验证的新登录回调对账 `source='sso'` 成员行，**手工授予永远优先**；未纳管集群的组直接忽略。
 - **管理入口**：Settings → Access（超管）先选集群 → 项目建删 → 项目详情（成员增删改角色、关联本集群 namespace）→ 用户总览（每人在各集群的生效权限、最后登录）→ 勾选用户批量加入当前集群的某项目某角色 → 用户直接授权（跨集群）。namespace 一律**实时下拉选择**（集群不可达则禁用授权并提示）；建项目时「自动关联同名命名空间」默认开启（不存在则创建），结果以 `created/exists/error` 明示。
 - **离线 CLI**：`projects` / `grants` 子命令仅凭 DSN 维护项目、成员、关联与直接授权，运行中的网关半分钟内对账。
 - **本人视角**：`GET /api/me/grants` 返回自己的生效授权并标注归因（direct / project:<name>）。
@@ -137,10 +137,9 @@
 
 - 每集群可标记为**生产集群**，一律带写保护、不提供「直写」档；策略默认 `confirm`，可升级为 `dual`。策略是网关侧状态，保存**即时生效、不重启子进程**；集群列表行显示徽标。
 - **`confirm`**：reviewed apply 落地前弹窗列出集群名与目标资源清单，须本人确认。
-- **`dual`**：服务端拦截 Tier-1 写路径（`resources/apply`、资源 PUT/DELETE；dry-run 预览不拦），请求原样记录进 PG 并返回 403 `approval_required`；scale/exec/port-forward/MCP 等动作类写入不在拦截范围。读不下请求体或记录失败一律拒绝（fail-closed）；同一申请人重复提交完全相同的请求幂等返回同一条 pending。
-- **审批资格**（服务端强制）：审批人 ≠ 申请人（自批永远 403）；超管恒可审，否则须对**全部**目标 namespace 持 ops 生效授权；cluster-scoped / 无 namespace / 解析失败的请求仅超管可审。
-- **重放**：批准时网关向子进程逐字节重建原始请求并注入**审批人**身份头，由子进程诚实做 RBAC 裁决；资源已漂移时 reviewed-version 护栏返回 409，审批落 `failed` 并保留错误详情，可重试批准。
-- **首页 Approvals 卡片**：全体网关用户可见，只在有待办时渲染（分「待我审批」与「我的申请」两区，pending 可撤销，终态历史不上首页）；被拦截的写入在原地以内联提示指向该卡片。
+- **`dual`**：服务端拦截 Tier-1 单资源写入（`POST /api/resources/apply` 与资源 PUT/DELETE；不拦 dry-run），保存在 PostgreSQL 并返回 403 `approval_required`。多资源清单和现有 UI 的批量删除、重启、扩缩容被拒绝；普通单项扩缩容、exec、port-forward、MCP 等不属于 Tier-1。相同的待审提交复用原待审单。
+- **审批资格**：申请人和审批人必须不同，两人都须具备当前网关授权及 Kubernetes 对目标资源的操作权限；集群级资源仅超管可提交及审批。无法确定单一目标时拒绝请求。
+- **执行与核对**：PostgreSQL 先原子认领，再按申请人身份执行。若撤销先成功则不会写入。执行中显示 `Executing`；超时或结果不明显示 `Needs verification`，须核对真实资源，不自动重试，也不能再次批准原单。
 
 ![生产集群开关与策略下拉](docs/images/09-cluster-production.png)
 
@@ -301,9 +300,9 @@ Set Ingress：ALB 方案预填存量路由（域名、路径、后端服务与�
 ### PAT + MCP（AI Agent 长效凭据）
 
 - **为什么需要**：浏览器会话 cookie 只有 4h TTL，MCP/API 这类静态 header 客户端拿不住；PAT 是以签发者身份行事的长效 Bearer 凭据。
-- **创建入口**：首页 MCP 弹窗内的 API tokens 段（令牌管理唯一入口，不在 Settings 里）——填名称 + 选有效期（永不过期 / 30 天 / 90 天 / 1 年），明文**仅在创建响应中展示一次**，可一键复制令牌 / 完整 `Authorization` 头 / 含当前 MCP 端点的 `mcpServers` JSON 配置。超管额外看到全量列表并可吊销任何人的令牌。
+- **创建入口**：首页 MCP 弹窗内的 API tokens 段（令牌管理唯一入口，不在 Settings 里）——填名称 + 选有效期（30 天 / 90 天 / 1 年），明文**仅在创建响应中展示一次**，可一键复制令牌 / 完整 `Authorization` 头 / 含当前 MCP 端点的 `mcpServers` JSON 配置。超管额外看到全量列表并可吊销任何人的令牌。
 - **格式与存储**：`radar_pat_` + 64 位 hex；PG 只存 SHA-256 哈希与公开短 id，库内无明文；每用户上限 20 个；`last_used_at` 节流更新供面板展示活跃度。
-- **权限语义**：等同签发者本人——集群可见性、namespace RBAC、审计身份全部沿用现有授权体系；不触发首登自举。
+- **权限语义**：等同签发者本人——集群可见性、namespace RBAC、审计身份全部沿用现有授权体系；读取服务端当前权限和停用状态，不触发 SSO 同步。
 - **吊销即时生效**：删行即失效（每请求查库，无缓存窗口），过期在 SQL 层强制。
 - **边界**：PAT 只认证数据面 `/c/<name>/…`（含 `/mcp`）；管理 API 与 `connection/retry` 一律拒绝 PAT。网关转发前**必剥 `Authorization` 头**——子进程会把 bearer 当作转发的 K8s token，网关凭据绝不到达子进程。
 
@@ -341,7 +340,7 @@ YAML 页签与编辑入口。卡死字段救援发生在反代层的保存/预�
 - **语言开关**：界面可切回英文，偏好持久化。
 - **Qadar 品牌**：侧边栏 logo、名称与副标（Based on Radar）替换，浅色冰蓝主题与画布渐变；About/浏览器标题等其余品牌面保持上游。
 - **隐藏上游推广**：默认移除侧边栏「更新动态 / 社区」、顶栏 GitHub star、报告页 Ask in Slack / Report Bug 等入口；`RADAR_HIDE_COMMUNITY=0 ./build.sh` 可还原上游行为。
-- **单独汉化构建**：`./build-zh-radar.sh` 产出只带汉化、不带网关补丁的单集群中文版 `radar/radar`。
+- **单独汉化构建**：`./build-zh-radar.sh` 产出只带汉化、不带网关补丁的单集群中文版 `bin/radar-zh`，不会覆盖原版 `radar/radar`。
 
 ![汉化后的首页](docs/images/37-home.png)
 
@@ -380,7 +379,7 @@ YAML 页签与编辑入口。卡死字段救援发生在反代层的保存/预�
 ├── docs/                   # multicluster.md（部署/纳管/超管）、configuration.zh-CN.md
 ├── dev/dex.yaml            # 本地测试 IdP（Dex）配置
 ├── build.sh                # 一键构建：前端补丁 → embed → 生成 overlay.json → go build -overlay
-├── run-gateway.sh          # 本地开发启动（环境变量可覆盖全部默认值）
+├── run.sh          # 本地开发启动（环境变量可覆盖全部默认值）
 ├── overlay.json            # build.sh 自动生成的 Go overlay 映射（勿手改）
 └── LICENSE                 # Apache-2.0（保留上游 Skyhook 版权声明）
 ```
@@ -409,7 +408,7 @@ YAML 页签与编辑入口。卡死字段救援发生在反代层的保存/预�
 | 新建 namespace 注入 PodSecurity 基线，显式值不覆盖 | `TestApplyInjectsNamespaceBaseline` / `TestApplyBaselineRespectsExplicitAndOtherKinds` |
 | 子进程 env 钉死 shared 判定副作用（上报关闭等） | `TestChildEnvPinsSharedInstallOptOuts` / `TestSpawnWidensNamespaceListTimeout` |
 | 卡死字段清理顺序、JSON Pointer 转义、冲突上报 | `TestRemoveOrder` / `TestStuckFieldRemovalConflictSurfacesApplied` |
-| 双人审批：自批拒绝、多 namespace 全覆盖、重放失败可重试 | `TestApplyApprovalLifecycle` / `TestApplyMultiNamespaceNeedsFullCoverage` / `TestApplyReplayFailureRetryable` |
+| 双人审批：拒绝自批和批量、并发只认领一次、结果不明不重试 | `TestApplyApprovalLifecycle` / `TestApplyRejectsMultipleResourcesWithoutForwarding` / `TestApplyConcurrentApprovalAndCancellation` / `TestApplyReplayFailureIsTerminal` |
 | 配额扩容申请生命周期、批准合并存量、失败可重试 | `TestQuotaRequestLifecycle` / `TestQuotaApproveMergesExisting` / `TestQuotaApproveFailureRetryable` |
 | 凭据分级可见（值仅超管、ops 留空不抹值） | `TestCredentialsVisibilityTiers` / `TestCredentialsCRUD` |
 | ACK 成本只在「无源」时注入、已有源/错误裁决透传、fail-closed | `TestACKInjectPassthrough` / `TestACKInjectFailClosed` / `TestACKMapSummaryMixedWeights` |
@@ -430,12 +429,12 @@ npm run test:ui
 ## 构建与运行
 
 ```bash
-./build.sh            # 产物：radar/radar（内嵌补丁+汉化前端）+ bin/radar-multicluster
-./run-gateway.sh      # 本地开发：需 PG 与 Dex（钉钉/飞书模式无需 IdP），详见 docs/multicluster.md
-./build-zh-radar.sh   # 只要汉化、不要网关补丁：单集群中文版 radar/radar
+./build.sh            # 产物：原版 radar/radar + bin/radar-multicluster + bin/radar-web
+./run.sh      # 本地开发：需 PG 与 Dex（钉钉/飞书模式无需 IdP），详见 docs/multicluster.md
+./build-zh-radar.sh   # 只要汉化、不要网关补丁：单集群中文版 bin/radar-zh
 ```
 
-构建默认 `CGO_ENABLED=0`（Rosetta 环境必需）与 `RADAR_HIDE_COMMUNITY=1`；改 `ui/` 组件时可走 vite 热更新开发链（`PUBLIC_URL=http://localhost:9273 ./run-gateway.sh` + `npx vite --config ../../ui/vite.config.gateway.ts`），不必每次全量构建。
+构建默认 `CGO_ENABLED=0`（Rosetta 环境必需）与 `RADAR_HIDE_COMMUNITY=1`；改 `ui/` 组件时可走 vite 热更新开发链（`PUBLIC_URL=http://localhost:9273 ./run.sh` + `npx vite --config ../../ui/vite.config.gateway.ts`），不必每次全量构建。
 
 接入步骤见 [docs/onboarding.zh-CN.md](docs/onboarding.zh-CN.md)；线上参数、纳管流程、超管恢复（break-glass）、钉钉/飞书应用权限与部门编码设置、前端热更新开发链见 [docs/multicluster.md](docs/multicluster.md)；上游配置项中文说明见 [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md)。
 
@@ -448,7 +447,7 @@ npm run test:ui
 - **升级与故障域隔离**：网关/上游升级、重启、OOM 均不影响业务集群；kubeconfig 凭据集中在 ECS + PG，暴露面小于散落在集群内的 Secret。
 - 网络要求：ECS 能可达各集群 API Server 与 IdP（OIDC issuer，或钉钉/飞书开放平台 API）即可；子进程全部绑回环端口，网关是唯一对外入口。
 - **子进程端口绝不可暴露**：子进程跑在 `--auth-mode=proxy`，无条件信任 `X-Forwarded-User` / `X-Forwarded-Groups`——绕过网关直连回环端口即可伪造任意身份。不要做端口发布/公网转发，共享主机部署时确保主机访问本身受控（详见 docs/multicluster.md 的安全章节）。
-- **生产必须 HTTPS**：钉钉/飞书模式的身份来自服务端 TLS 直连上游 API（无 id_token 可验签），`--public-url` 须为 https；上线前先 `admins add <你的邮箱>` 预置超管，避免首登自举被他人抢走。
+- **生产必须 HTTPS**：钉钉/飞书模式的身份来自服务端 TLS 直连上游 API（无 id_token 可验签），`--public-url` 须为 https；首次安装先用 `admins add <你的邮箱>` 离线预置超管；登录不会自动授予超管权限。
 
 ## 许可证
 

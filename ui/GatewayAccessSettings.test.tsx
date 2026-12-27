@@ -5,6 +5,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { GatewayAccessSettings } from './GatewayAccessSettings'
 import { GatewayClustersSettings } from './GatewayClustersSettings'
+import { GatewayOpsPendingBanner } from './GatewayClusterSwitcher'
+import { setBasename } from '@radar-web/api/config'
 
 vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
 
@@ -57,7 +59,7 @@ function stubFetch(admin = true) {
           { username: 'alice@example.com', admin: true, grants: [] },
           { username: 'bob@example.com', admin: false, grants: [{ cluster: 'alpha', namespace: 'shop', role: 'readonly' }] },
           { username: 'carol@example.com', admin: false, grants: [
-            { cluster: 'alpha', namespace: 'logs', role: 'ops' },
+            { cluster: 'alpha', namespace: 'logs', role: 'ops', gated: true },
             { cluster: 'beta', namespace: 'web', role: 'readonly' },
           ] },
         ] })
@@ -159,6 +161,59 @@ async function openProject() {
   // Members + namespaces queries resolve after the panel mounts.
   await settle()
 }
+
+describe('GatewayOpsPendingBanner', () => {
+  const username = 'carol@example.com'
+  const queryKey = ['gateway-ops-pending', 'alpha', username]
+
+  afterEach(() => setBasename(''))
+
+  async function renderBanner() {
+    setBasename('/c/alpha')
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <GatewayOpsPendingBanner username={username} />
+        </QueryClientProvider>,
+      )
+    })
+    await vi.waitFor(() => expect(client.getQueryState(queryKey)?.fetchStatus).toBe('idle'))
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  }
+
+  it('shows only the current cluster’s gated ops grants, and clears when they are no longer gated', async () => {
+    const fetchGrants = vi.fn(async () => Response.json({ username, admin: false, grants: [
+      { cluster: 'alpha', namespace: 'pending-shop', role: 'ops', gated: true },
+      { cluster: 'alpha', namespace: 'active-ops', role: 'ops' },
+      { cluster: 'alpha', namespace: 'view-only', role: 'readonly' },
+      { cluster: 'beta', namespace: 'other-cluster', role: 'ops', gated: true },
+    ] }))
+    vi.stubGlobal('fetch', fetchGrants)
+    await renderBanner()
+    expect(fetchGrants).toHaveBeenCalledWith('/api/me/grants?cluster=alpha', expect.objectContaining({ credentials: 'same-origin' }))
+    expect(container.querySelector('[role="status"]')?.textContent).toContain('Ops pending')
+    expect(container.textContent).toContain('Ask a cluster administrator')
+    expect([...container.querySelectorAll('code[data-no-translate]')].map(el => el.textContent)).toEqual(['pending-shop'])
+
+    fetchGrants.mockResolvedValueOnce(Response.json({ username, admin: false, grants: [
+      { cluster: 'alpha', namespace: 'pending-shop', role: 'ops' },
+    ] }))
+    await act(async () => { await client.refetchQueries({ queryKey }) })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    expect(container.querySelector('[role="status"]')).toBeNull()
+  })
+
+  it.each([
+    [username, true],
+    ['different@example.com', false],
+  ])('hides grant status for response username %s and admin=%s', async (respondingUser, admin) => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ username: respondingUser, admin, grants: [
+      { cluster: 'alpha', namespace: 'pending-shop', role: 'ops', gated: true },
+    ] })))
+    await renderBanner()
+    expect(container.querySelector('[role="status"]')).toBeNull()
+  })
+})
 
 describe('GatewayAccessSettings', () => {
   it('lists projects from the selected cluster API', async () => {
@@ -361,6 +416,20 @@ describe('GatewayAccessSettings', () => {
     await click('Grant namespace')
     await settle()
     expect(usersGETs()).toBeGreaterThan(before)
+  })
+
+  // An ops grant the PSA gate refuses (gated) keeps read access and is flagged
+  // with an "Ops pending" badge so the admin knows to enable protection.
+  it('flags a gated ops grant with an Ops pending badge', async () => {
+    stubFetch()
+    await render()
+    await settle()
+    expect(container.textContent).toContain('Ops pending')
+    const badge = [...container.querySelectorAll('span')].find((s) => s.textContent === 'Ops pending')
+    expect(badge?.getAttribute('title')).toContain('PodSecurity baseline')
+    // The identifier chip is protected from translation; the badge is not.
+    const protectedChips = [...container.querySelectorAll('[data-no-translate]')].map((s) => s.textContent)
+    expect(protectedChips).toContain('alpha/logs')
   })
 
   it('re-roles a member via PUT on the encoded username', async () => {

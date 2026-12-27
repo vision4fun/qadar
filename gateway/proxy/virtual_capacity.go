@@ -191,6 +191,10 @@ func (g *gateway) correctVirtualCapacity(resp *http.Response) error {
 	default:
 		return nil
 	}
+	// 租户数据已按物理节点收窄，不能再扣全集群的虚拟节点。
+	if admin, err := g.sup.repo.IsAdmin(resp.Request.Header.Get("X-Forwarded-User")); err != nil || !admin {
+		return nil
+	}
 	if enc := resp.Header.Get("Content-Encoding"); enc != "" && enc != "identity" {
 		return nil
 	}

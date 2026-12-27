@@ -24,11 +24,13 @@ import (
 // changes apply immediately; a running gateway watches the roster and
 // reconciles the cluster-admin bindings within seconds (no restart).
 
-const adminsUsage = `usage: multicluster admins <list|add|remove> [username] [--postgres-dsn DSN]
+const adminsUsage = `usage: multicluster admins <list|add|remove|disable|enable> [username] [--postgres-dsn DSN]
 
   list             print the super-admin roster
   add <username>   register a super admin (the OIDC username, usually an email)
   remove <username> revoke one (never the last)
+  disable <username> deny login and new Cookie/PAT requests for any SSO account
+  enable <username>  restore access for the account
 
 The DSN may also come from RADAR_TIMELINE_POSTGRES_DSN. A running gateway
 reconciles cluster-admin bindings automatically within seconds — no restart
@@ -94,7 +96,7 @@ func adminsCommand(repo clusterRepo, args []string, out io.Writer) error {
 			return err
 		}
 		if len(admins) == 0 {
-			fmt.Fprintln(out, "no super admins registered (the first login bootstraps one)")
+			fmt.Fprintln(out, "no super admins registered; provision one with admins add <username>")
 			return nil
 		}
 		for _, name := range admins {
@@ -139,6 +141,19 @@ func adminsCommand(repo clusterRepo, args []string, out io.Writer) error {
 		fmt.Fprintln(out, "note: a running gateway reconciles cluster-admin bindings automatically within seconds")
 		return nil
 
+	case "disable", "enable":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: admins %s <username>", action)
+		}
+		name := strings.TrimSpace(args[1])
+		if name == "" || strings.ContainsAny(name, " \t\r\n") {
+			return errors.New("username is required")
+		}
+		if err := repo.SetUserDisabled(name, action == "disable"); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "account %sd: %s\n", action, name)
+		return nil
 	default:
 		return fmt.Errorf("unknown admins action %q\n%s", action, adminsUsage)
 	}

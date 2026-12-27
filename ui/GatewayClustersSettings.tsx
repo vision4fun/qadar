@@ -6,8 +6,10 @@ import { ChildParamFields, GatewayChildParams, useChildParamCatalog } from './Ga
 
 interface GatewayCluster {
   name: string
-  url: string
+  url?: string
   ready: boolean
+  removing?: boolean
+  unavailable?: boolean
   context?: string
   prometheusUrl?: string
   prometheusAuth?: boolean
@@ -15,13 +17,14 @@ interface GatewayCluster {
   prometheusClusterLabel?: string
   production?: boolean
   confirmPolicy?: string
+  opsPsaExempt?: boolean
 }
 
 // The gateway serves its management API at the origin root — outside every
 // cluster's base path — so these fetches deliberately bypass apiFetch's
 // cluster-scoped apiBase (same contract as GatewayClusterSwitcher).
-async function fetchClusters(): Promise<GatewayCluster[]> {
-  const res = await fetch('/api/clusters', { credentials: 'same-origin' })
+async function fetchClusters(managed: boolean): Promise<GatewayCluster[]> {
+  const res = await fetch(managed ? '/api/clusters?managed=1' : '/api/clusters', { credentials: 'same-origin' })
   if (!res.ok) throw new Error(`gateway clusters: ${res.status}`)
   const data: unknown = await res.json()
   if (!Array.isArray(data)) throw new Error('gateway clusters: unexpected response shape')
@@ -33,6 +36,7 @@ async function addCluster(input: {
   prometheusUrl?: string; prometheusHeader?: string
   prometheusSingleCluster?: boolean; prometheusClusterLabel?: string
   production?: boolean; confirmPolicy?: string
+  opsPsaExempt?: boolean
   params?: Record<string, string>
 }): Promise<void> {
   const res = await fetch('/api/clusters', {
@@ -53,6 +57,7 @@ async function updateCluster(name: string, input: {
   prometheusUrl: string; prometheusHeader?: string
   prometheusSingleCluster?: boolean; prometheusClusterLabel?: string
   production?: boolean; confirmPolicy?: string
+  opsPsaExempt?: boolean
 }): Promise<void> {
   const res = await fetch(`/api/clusters/${encodeURIComponent(name)}`, {
     method: 'PATCH',
@@ -63,12 +68,22 @@ async function updateCluster(name: string, input: {
   if (!res.ok) throw new Error((await res.text()).trim() || `update failed: ${res.status}`)
 }
 
-async function removeCluster(name: string): Promise<void> {
-  const res = await fetch(`/api/clusters/${encodeURIComponent(name)}`, {
+async function removeCluster(name: string): Promise<{ rbacCleanupIncomplete?: boolean }> {
+  let res = await fetch(`/api/clusters/${encodeURIComponent(name)}`, {
     method: 'DELETE',
     credentials: 'same-origin',
+    headers: { Prefer: 'respond-async' },
   })
+  if (res.status === 202) {
+    const receipt = res.headers.get('Location')
+    if (!receipt) throw new Error('Removal status unavailable. Refresh the cluster list.')
+    do {
+      await new Promise(resolve => setTimeout(resolve, 1000))
+      res = await fetch(receipt, { credentials: 'same-origin' })
+    } while (res.status === 202)
+  }
   if (!res.ok) throw new Error((await res.text()).trim() || `remove failed: ${res.status}`)
+  return res.json()
 }
 
 export interface GatewayAdminMe {
@@ -79,8 +94,8 @@ export interface GatewayAdminMe {
 // useGatewayAdminMe answers "is the signed-in user a gateway super admin?"
 // from the gateway root API. Non-admins (and standalone Radar, where the
 // endpoint 404s) get admin:false so the Multi-Cluster tab stays hidden.
-export function useGatewayAdminMe(enabled: boolean) {
-  const { data } = useQuery({
+export function useGatewayAdminMeQuery(enabled: boolean) {
+  return useQuery({
     queryKey: ['gateway-admin-me'],
     queryFn: async (): Promise<GatewayAdminMe> => {
       const res = await fetch('/api/admins/me', { credentials: 'same-origin' })
@@ -90,7 +105,10 @@ export function useGatewayAdminMe(enabled: boolean) {
     enabled,
     staleTime: 60_000,
   })
-  return data
+}
+
+export function useGatewayAdminMe(enabled: boolean) {
+  return useGatewayAdminMeQuery(enabled).data
 }
 
 const inputClass =
@@ -218,8 +236,8 @@ function AutoDiscoverSwitch({ value, onChange, description, label = 'Auto-discov
 export function GatewayClustersSettings({ active }: { active: boolean }) {
   const queryClient = useQueryClient()
   const { data: clusters, isLoading, error } = useQuery({
-    queryKey: ['gateway-clusters'],
-    queryFn: fetchClusters,
+    queryKey: ['gateway-managed-clusters'],
+    queryFn: () => fetchClusters(true),
     refetchInterval: active ? 5_000 : false,
   })
 
@@ -239,6 +257,9 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
   // post-adopt restart. Parameter inputs render from the server catalog.
   const [adoptProduction, setAdoptProduction] = useState(false)
   const [adoptPolicy, setAdoptPolicy] = useState<'confirm' | 'dual'>('confirm')
+  // Positive "gate on" view of the backend's fail-closed opsPsaExempt flag:
+  // new clusters keep the PodSecurity gate enforced unless opted out.
+  const [adoptOpsPsaGate, setAdoptOpsPsaGate] = useState(true)
   const [adoptParams, setAdoptParams] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
   const [formError, setFormError] = useState('')
@@ -247,7 +268,9 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
   const [adopting, setAdopting] = useState(false)
   const { data: paramCatalog } = useChildParamCatalog(adopting)
   const [confirming, setConfirming] = useState<string | null>(null)
+  const [removing, setRemoving] = useState<string | null>(null)
   const [removeError, setRemoveError] = useState('')
+  const [removeWarning, setRemoveWarning] = useState('')
 
   // Per-cluster connection edit: auto-discovery is the default; a stored URL
   // opens the panel in manual mode. Only the URL prefills — the kubeconfig
@@ -266,6 +289,7 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
   const [editClusterLabel, setEditClusterLabel] = useState('')
   const [editProduction, setEditProduction] = useState(false)
   const [editPolicy, setEditPolicy] = useState<'' | 'confirm' | 'dual'>('')
+  const [editOpsPsaGate, setEditOpsPsaGate] = useState(true)
   const [editError, setEditError] = useState('')
 
   // Per-cluster launch-parameter editor (GatewayChildParams); mutually
@@ -274,7 +298,10 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
   // beside Cordon and the bulk bar beside Delete.)
   const [paramEditing, setParamEditing] = useState<string | null>(null)
 
-  const refresh = () => queryClient.invalidateQueries({ queryKey: ['gateway-clusters'] })
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: ['gateway-managed-clusters'] })
+    void queryClient.invalidateQueries({ queryKey: ['gateway-clusters'] })
+  }
 
   const handleAdd = async () => {
     setFormError('')
@@ -313,11 +340,13 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
         ...scope,
         production: adoptProduction,
         confirmPolicy: adoptProduction ? adoptPolicy : '',
+        opsPsaExempt: !adoptOpsPsaGate,
         params: adoptParams,
       })
       setName(''); setKubeconfig(''); setContext(''); setPromAuto(true); setPromUrl(''); setPromHeader(''); setPromAK(''); setPromSK('')
       setAdoptSingleCluster(false); setAdoptClusterLabel('')
       setAdoptProduction(false); setAdoptPolicy('confirm'); setAdoptParams({})
+      setAdoptOpsPsaGate(true)
       setAdopting(false)
       refresh()
     } catch (e) {
@@ -341,6 +370,7 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
     setEditSingleCluster(!!c.prometheusSingleCluster)
     setEditClusterLabel(c.prometheusClusterLabel ?? '')
     setEditProduction(!!c.production)
+    setEditOpsPsaGate(!c.opsPsaExempt)
     // Production always carries protection: legacy records with an empty
     // policy prefill the confirm default, never "direct writes".
     setEditPolicy(c.production ? ((c.confirmPolicy as '' | 'confirm' | 'dual') || 'confirm') : '')
@@ -361,6 +391,11 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
     const wantPolicy = editProduction ? editPolicy || 'confirm' : ''
     const protectionChanged = editProduction !== !!current?.production || wantPolicy !== (current?.confirmPolicy ?? '')
     const protection = protectionChanged ? { production: editProduction, confirmPolicy: wantPolicy } : {}
+    // The ops PodSecurity gate rides along only when changed (minimal PATCH).
+    // The UI holds the positive "gate on" view; the API stores the exemption.
+    const wantExempt = !editOpsPsaGate
+    const gateChanged = wantExempt !== !!current?.opsPsaExempt
+    const gate = gateChanged ? { opsPsaExempt: wantExempt } : {}
     // Trust assertions ride along only when changed, same minimal-PATCH
     // contract as protection. Switching back to auto-discovery never sends
     // them — the backend clears assertions with the URL/credential change.
@@ -372,7 +407,7 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
     if (editAuto) {
       setBusy(true)
       try {
-        await updateCluster(clusterName, { prometheusUrl: '', prometheusHeader: '', ...kc, ...protection })
+        await updateCluster(clusterName, { prometheusUrl: '', prometheusHeader: '', ...kc, ...protection, ...gate })
         setEditing(null)
         refresh()
       } catch (e) {
@@ -406,6 +441,7 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
         ...scope,
         ...kc,
         ...protection,
+        ...gate,
       })
       setEditing(null)
       refresh()
@@ -418,24 +454,22 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
 
   const handleRemove = async (clusterName: string) => {
     setRemoveError('')
-    setBusy(true)
+    setConfirming(null)
+    setRemoving(clusterName)
     try {
-      await removeCluster(clusterName)
-      setConfirming(null)
-      // Removing the cluster this very instance serves strands the tab on a
-      // dead /c/<name>/ path — hop to a survivor, or the gateway's setup
-      // page when nothing is left.
+      const result = await removeCluster(clusterName)
+      if (result.rbacCleanupIncomplete) setRemoveWarning(clusterName)
+      // 保留有警告的页面，避免自动跳转吞掉提示。用户仍可从页首进入网关管理。
       const current = window.location.pathname.match(/^\/c\/([^/]+)\//)?.[1]
-      if (current === clusterName) {
-        const remaining = await fetchClusters().catch(() => [] as GatewayCluster[])
+      if (current === clusterName && !result.rbacCleanupIncomplete) {
+        const remaining = await fetchClusters(false).catch(() => [] as GatewayCluster[])
         window.location.assign(remaining[0]?.url ?? '/')
-        return
       }
-      refresh()
     } catch (e) {
       setRemoveError(e instanceof Error ? e.message : String(e))
     } finally {
-      setBusy(false)
+      refresh()
+      setRemoving(null)
     }
   }
 
@@ -443,7 +477,10 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
     <div className="space-y-5">
       {/* Managed clusters */}
       <div>
-        <h4 className="text-xs font-semibold uppercase tracking-wider text-theme-text-tertiary">Managed clusters</h4>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="text-xs font-semibold uppercase tracking-wider text-theme-text-tertiary">Managed clusters</h4>
+          <a href="/clusters" className="text-xs text-accent-text hover:underline">Gateway cluster management</a>
+        </div>
         {error && (
           <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">
             Can't reach the gateway's cluster list. Sign in again if your session expired.
@@ -455,7 +492,12 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
         {clusters && clusters.length === 0 && (
           <p className="mt-2 text-sm text-theme-text-secondary">No clusters yet — adopt one below.</p>
         )}
-        {removeError && <p className="mt-2 text-xs text-red-600 dark:text-red-400">{removeError}</p>}
+        {removeWarning && (
+          <p role="status" className="mt-2 text-xs text-amber-700 dark:text-amber-300">
+            {removeWarning}: <span>Unmanaged, but not all in-cluster permissions could be cleaned up.</span>
+          </p>
+        )}
+        {removeError && <p role="alert" className="mt-2 text-xs text-red-600 dark:text-red-400">{removeError}</p>}
         <ul className="mt-2 space-y-1.5">
           {(clusters ?? []).map(c => (
             <li key={c.name} className="rounded-md border border-theme-border bg-theme-elevated px-3 py-2">
@@ -463,27 +505,36 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
                 <div className="flex min-w-0 items-center gap-2.5">
                   <span
                     className={clsx('h-2 w-2 shrink-0 rounded-full', c.ready ? 'bg-emerald-500' : 'bg-amber-500')}
-                    title={c.ready ? 'ready' : 'starting'}
+                    title={c.removing ? 'cleanup pending' : c.unavailable ? 'unavailable' : c.ready ? 'ready' : 'starting'}
                   />
                   <div className="min-w-0">
-                    <a href={c.url} className="block truncate text-sm font-medium text-theme-text-primary hover:text-accent-text">{c.name}</a>
+                    {c.url ? (
+                      <a href={c.url} className="block truncate text-sm font-medium text-theme-text-primary hover:text-accent-text">{c.name}</a>
+                    ) : (
+                      <span className="block truncate text-sm font-medium text-theme-text-primary">{c.name}</span>
+                    )}
                     <span className="block truncate text-[11px] text-theme-text-tertiary">
-                      {c.context ? `context: ${c.context}` : c.url}{!c.ready && ' · starting…'}
+                      {c.removing ? 'Cleanup pending · retry removal' : c.unavailable ? 'Instance unavailable' : (c.context ? `context: ${c.context}` : c.url)}
+                      {!c.unavailable && !c.ready && ' · starting…'}
                       {c.prometheusUrl ? ` · metrics: ${c.prometheusUrl}` : ' · metrics: auto'}
                       {c.prometheusSingleCluster ? ' · single-cluster trust' : c.prometheusClusterLabel ? ` · cluster label: ${c.prometheusClusterLabel}` : ''}
                       {c.production && ` · production cluster${c.confirmPolicy === 'dual' ? ' · dual approval' : ' · self confirmation'}`}
                     </span>
                   </div>
                 </div>
-                {confirming === c.name ? (
+                {removing === c.name ? (
+                  <span role="status" className="flex shrink-0 items-center gap-2 text-xs text-theme-text-secondary">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" /> <span>Removing…</span>
+                  </span>
+                ) : confirming === c.name ? (
                   <span className="flex shrink-0 items-center gap-2 text-xs">
-                    <span className="text-theme-text-secondary">Stop instance & delete history?</span>
+                    <span className="text-theme-text-secondary">{c.removing ? 'Retry cleanup?' : 'Stop instance & delete history?'}</span>
                     <button
                       type="button"
                       disabled={busy}
                       onClick={() => handleRemove(c.name)}
                       className="rounded bg-red-600 px-2 py-1 font-medium text-white hover:bg-red-500 disabled:opacity-50"
-                    >Remove</button>
+                    >{c.removing ? 'Retry removal' : 'Remove'}</button>
                     <button
                       type="button"
                       disabled={busy}
@@ -495,7 +546,7 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
                   <span className="flex shrink-0 items-center gap-0.5">
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || c.unavailable}
                       onClick={() => startEdit(c)}
                       aria-label={`Edit metrics connection for ${c.name}`}
                       title="Prometheus connection"
@@ -503,7 +554,7 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
                     ><Pencil className="h-4 w-4" /></button>
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || c.unavailable}
                       onClick={() => { setParamEditing(paramEditing === c.name ? null : c.name); setEditing(null); setConfirming(null) }}
                       aria-label={`Edit launch parameters for ${c.name}`}
                       title="Launch parameters"
@@ -511,15 +562,15 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
                     ><SlidersHorizontal className="h-4 w-4" /></button>
                     <button
                       type="button"
-                      disabled={busy}
+                      disabled={busy || removing !== null}
                       onClick={() => { setConfirming(c.name); setRemoveError(''); setEditing(null); setParamEditing(null) }}
-                      aria-label={`Remove ${c.name}`}
+                      aria-label={c.removing ? `Retry removal of ${c.name}` : `Remove ${c.name}`}
                       className="rounded p-1.5 text-theme-text-tertiary hover:bg-theme-surface hover:text-red-500 disabled:opacity-50"
                     ><Trash2 className="h-4 w-4" /></button>
                   </span>
                 )}
               </div>
-              {editing === c.name && (
+              {!c.unavailable && editing === c.name && (
                 <div className="mt-2 space-y-2 border-t border-theme-border-subtle pt-2">
                   {/* Write protection comes first: production switch + policy,
                       then the Prometheus connection below the divider. */}
@@ -540,6 +591,16 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
                           <option value="dual">Dual approval — a second authorized operator must approve</option>
                         </select>
                       ) : undefined}
+                    />
+                  </div>
+                  <div>
+                    <AutoDiscoverSwitch
+                      label="Require PodSecurity for ops"
+                      value={editOpsPsaGate}
+                      onChange={setEditOpsPsaGate}
+                      description={editOpsPsaGate
+                        ? 'Ops grants only land in namespaces enforcing PodSecurity baseline or restricted; unprotected namespaces fall back to read-only'
+                        : 'Ops grants land in any namespace without PodSecurity protection, so ops users can create privileged pods and reach node root — relax this only on trusted test clusters'}
                     />
                   </div>
                   <div className="border-t border-theme-border-subtle" />
@@ -659,7 +720,7 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
                   </span>
                 </div>
               )}
-              {paramEditing === c.name && <GatewayChildParams cluster={c.name} />}
+              {!c.unavailable && paramEditing === c.name && <GatewayChildParams cluster={c.name} />}
             </li>
           ))}
         </ul>
@@ -735,6 +796,14 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
                 <option value="dual">Dual approval — a second authorized operator must approve</option>
               </select>
             ) : undefined}
+          />
+          <AutoDiscoverSwitch
+            label="Require PodSecurity for ops"
+            value={adoptOpsPsaGate}
+            onChange={setAdoptOpsPsaGate}
+            description={adoptOpsPsaGate
+              ? 'Ops grants only land in namespaces enforcing PodSecurity baseline or restricted; unprotected namespaces fall back to read-only'
+              : 'Ops grants land in any namespace without PodSecurity protection, so ops users can create privileged pods and reach node root — relax this only on trusted test clusters'}
           />
           <AutoDiscoverSwitch
             value={promAuto}
@@ -824,7 +893,7 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
               />
             </div>
           )}
-          {formError && <p className="text-xs text-red-600 dark:text-red-400">{formError}</p>}
+          {formError && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{formError}</p>}
           <span className="flex items-center gap-2">
             <button
               type="button"
@@ -833,7 +902,7 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
               className="flex items-center gap-1.5 rounded-md bg-skyhook-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-skyhook-500 disabled:opacity-50"
             >
               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
-              Adopt cluster
+              {busy ? 'Checking cluster connection…' : 'Adopt cluster'}
             </button>
             <button
               type="button"

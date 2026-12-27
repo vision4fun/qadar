@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ClusterSwitcher, type ClusterSwitcherItem } from '@skyhook-io/k8s-ui'
+import { AlertBanner } from '@skyhook-io/k8s-ui/components/ui/AlertBanner'
 import { getBasename, stripBasename } from '@radar-web/api/config'
 
 interface GatewayCluster {
@@ -18,6 +19,50 @@ async function fetchGatewayClusters(): Promise<GatewayCluster[]> {
   const data: unknown = await res.json()
   if (!Array.isArray(data)) throw new Error('gateway clusters: unexpected response shape')
   return data as GatewayCluster[]
+}
+
+interface OwnGrants {
+  username: string
+  admin: boolean
+  grants: { cluster: string; namespace: string; role: string; gated?: boolean }[]
+}
+
+async function fetchPendingOps(cluster: string, username: string, signal: AbortSignal): Promise<string[]> {
+  const res = await fetch(`/api/me/grants?cluster=${encodeURIComponent(cluster)}`, { credentials: 'same-origin', signal })
+  if (!res.ok) throw new Error(`gateway grants: ${res.status}`)
+  const data: OwnGrants = await res.json()
+  if (data.username !== username || data.admin) return []
+  return data.grants
+    .filter(grant => grant.cluster === cluster && grant.role === 'ops' && grant.gated === true)
+    .map(grant => grant.namespace)
+}
+
+export function GatewayOpsPendingBanner({ username }: { username: string }) {
+  const cluster = getBasename().replace(/^\/c\//, '')
+  const { data: namespaces, isError } = useQuery({
+    queryKey: ['gateway-ops-pending', cluster, username],
+    queryFn: ({ signal }) => fetchPendingOps(cluster, username, signal),
+    enabled: cluster !== '',
+    retry: false,
+    refetchInterval: query => query.state.data?.length ? 30_000 : false,
+  })
+  if (isError || !namespaces?.length) return null
+
+  return (
+    <div className="px-4 pt-3" role="status">
+      <AlertBanner
+        variant="warning"
+        className="mb-0"
+        title="Ops pending"
+        message="These grants are limited to read-only. Ask a cluster administrator to enable PodSecurity baseline or restricted enforcement."
+      >
+        <div className="mt-1.5 flex max-h-20 flex-wrap items-baseline gap-x-2 gap-y-1 overflow-y-auto text-xs text-theme-text-secondary">
+          <span>Affected namespaces:</span>
+          {namespaces.map(namespace => <code key={namespace} className="break-all font-mono" data-no-translate>{namespace}</code>)}
+        </div>
+      </AlertBanner>
+    </div>
+  )
 }
 
 interface GatewayClusterSwitcherProps {

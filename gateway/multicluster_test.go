@@ -16,12 +16,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	pkgauth "github.com/skyhook-io/radar/pkg/auth"
+	"github.com/skyhook-io/radar/pkg/traffic"
+	appsv1 "k8s.io/api/apps/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
 
@@ -76,11 +81,13 @@ type memRepo struct {
 	recs   map[string]ClusterRecord
 	admins []string // registration order, like radar_mc_admins.created_at
 	// Authorization model (store_grants.go), mirroring the PG tables.
-	users     map[string]bool
-	projects  []Project
-	members   []ProjectMember
-	projectNS []memProjectNS
-	userNS    []memUserNS
+	users      map[string]bool
+	identities map[string][]string
+	disabled   map[string]bool
+	projects   []Project
+	members    []ProjectMember
+	projectNS  []memProjectNS
+	userNS     []memUserNS
 	// Quota expansion workflow (store_quota.go), mirroring radar_mc_quota_requests.
 	quotaReqs []QuotaRequest
 	quotaSeq  int64
@@ -101,7 +108,6 @@ type memRepo struct {
 type memToken struct {
 	rec       APIToken
 	hash      string
-	groups    []string
 	plaintext string
 }
 
@@ -118,8 +124,14 @@ type memUserNS struct {
 
 func newMemRepo() *memRepo {
 	return &memRepo{
-		recs:        map[string]ClusterRecord{},
-		users:       map[string]bool{},
+		recs:  map[string]ClusterRecord{},
+		users: map[string]bool{},
+		// 路由测试签发 Cookie 前已认证的账号；登录专测通过真实回调或仓库夹具注册。
+		identities: map[string][]string{
+			"alice@example.com": {"devs", "ops"}, "bob@example.com": nil,
+			"carol@example.com": nil, "dave@example.com": nil,
+		},
+		disabled:    map[string]bool{},
 		childParams: map[string]map[string]string{},
 	}
 }
@@ -156,6 +168,18 @@ func (m *memRepo) UpdateCluster(rec ClusterRecord) error {
 		return sql.ErrNoRows
 	}
 	m.recs[rec.Name] = rec
+	return nil
+}
+
+func (m *memRepo) MarkClusterRemoving(name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.recs[name]
+	if !ok {
+		return sql.ErrNoRows
+	}
+	rec.Removing = true
+	m.recs[name] = rec
 	return nil
 }
 
@@ -247,16 +271,6 @@ func (m *memRepo) RemoveAdmin(username string) error {
 		}
 	}
 	return sql.ErrNoRows
-}
-
-func (m *memRepo) BootstrapAdmin(username string) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.admins) > 0 {
-		return false, nil
-	}
-	m.admins = append(m.admins, username)
-	return true, nil
 }
 
 // fakeKube swaps the supervisor's RBAC clientset factory for an in-memory
@@ -455,11 +469,20 @@ func injectChild(t *testing.T, sup *supervisor, name string, port int) {
 }
 
 func testGateway(t *testing.T) (*gateway, *supervisor, map[string]*childEcho) {
+	return testGatewayWithAdmins(t)
+}
+
+func testGatewayWithAdmins(t *testing.T, admins ...string) (*gateway, *supervisor, map[string]*childEcho) {
 	t.Helper()
 	cfg := testConfig(t)
 	repo := newMemRepo()
+	for _, username := range admins {
+		if err := repo.AddAdmin(username); err != nil {
+			t.Fatal(err)
+		}
+	}
 	sup := newSupervisor(cfg, repo)
-	fakeKube(sup) // bootstrap RBAC sync stays off the network
+	fakeKube(sup)
 	echoes := map[string]*childEcho{}
 	for _, name := range []string{"alpha", "beta"} {
 		// Repo records alongside the stub children: grant FKs and the
@@ -479,15 +502,15 @@ func testGateway(t *testing.T) (*gateway, *supervisor, map[string]*childEcho) {
 
 func sessionRequest(method, path string) *http.Request {
 	r := httptest.NewRequest(method, path, nil)
-	user := &pkgauth.User{Username: "alice@example.com", Groups: []string{"devs", "ops"}}
-	for _, c := range pkgauth.CreateSessionCookie(user, pkgauth.NewSessionID(), "", "test-secret", time.Hour, false) {
+	user := &pkgauth.User{Username: "alice@example.com", Groups: []string{"stale-cookie-group"}}
+	for _, c := range pkgauth.CreateSessionCookie(user, newGatewaySessionID(time.Now()), "", "test-secret", time.Hour, false) {
 		r.AddCookie(c)
 	}
 	return r
 }
 
 func TestGatewayRouting(t *testing.T) {
-	gw, _, echoes := testGateway(t)
+	gw, _, echoes := testGatewayWithAdmins(t, "alice@example.com")
 
 	t.Run("proxies with base path intact", func(t *testing.T) {
 		rec := httptest.NewRecorder()
@@ -558,8 +581,7 @@ func TestGatewayRouting(t *testing.T) {
 	})
 
 	t.Run("clusters api", func(t *testing.T) {
-		// alice bootstrapped as admin in the first subtest; anonymous callers
-		// now see an empty list (cluster visibility gate, tested separately).
+		// Fixture Alice is an admin. Anonymous callers see an empty list.
 		rec := httptest.NewRecorder()
 		gw.ServeHTTP(rec, sessionRequest("GET", "/api/clusters"))
 		var st []struct {
@@ -584,8 +606,104 @@ func TestGatewayRouting(t *testing.T) {
 	})
 }
 
+func TestGatewayTerwayTrafficSources(t *testing.T) {
+	for _, tc := range []struct {
+		name, daemonSet, upstreamCNI, active, detected, wantCNI, wantRecommendation string
+	}{
+		{"shared ENI replaces Beyla", "terway-eniip", "unknown", "", `[]`, "terway", "ack-terway-hubble"},
+		{"exclusive ENI identifies Terway", "terway-eni", "unknown", "", `[]`, "terway", "ack-terway-hubble"},
+		{"legacy Terway takes precedence", "terway", "cilium", "", `[]`, "terway", "ack-terway-hubble"},
+		{"other CNI keeps its advice", "cilium", "cilium", "", `[]`, "cilium", "beyla"},
+		{"installed Hubble keeps diagnostics", "terway-eniip", "unknown", "", `[{"name":"hubble","status":"not_found","message":"Relay pending"}]`, "terway", ""},
+		{"available Hubble needs no advice", "terway-eniip", "unknown", "hubble", `[{"name":"hubble","status":"available"}]`, "terway", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw, _, kube := nodeVisGateway(t)
+			_, err := kube.AppsV1().DaemonSets("kube-system").Create(context.Background(), &appsv1.DaemonSet{
+				ObjectMeta: metav1.ObjectMeta{Name: tc.daemonSet, Namespace: "kube-system"},
+			}, metav1.CreateOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			recommendation := `,"recommended":{"name":"beyla","helmChart":{"chartName":"beyla"}}`
+			if tc.active != "" {
+				recommendation = ""
+			}
+			upstream := fmt.Sprintf(`{"cluster":{"platform":"generic","cni":%q,"futureField":42},"active":%q,"detected":%s%s}`,
+				tc.upstreamCNI, tc.active, tc.detected, recommendation)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Accept-Encoding") != "identity" {
+					t.Errorf("Accept-Encoding = %q, want identity", r.Header.Get("Accept-Encoding"))
+				}
+				_, _ = io.WriteString(w, upstream)
+			}))
+			t.Cleanup(srv.Close)
+			port := srv.Listener.Addr().(*net.TCPAddr).Port
+			req := httptest.NewRequest(http.MethodGet, "/c/alpha/api/traffic/sources?recent=1", nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			res := httptest.NewRecorder()
+			gw.proxyFor(&child{name: "alpha", port: port}).ServeHTTP(res, req)
+			var got traffic.SourcesResponse
+			if err := json.Unmarshal(res.Body.Bytes(), &got); err != nil || res.Code != http.StatusOK {
+				t.Fatalf("response %d: %s (%v)", res.Code, res.Body, err)
+			}
+			if got.Cluster.CNI != tc.wantCNI || got.Active != tc.active || !strings.Contains(res.Body.String(), `"futureField":42`) {
+				t.Errorf("unexpected cluster or active source: %s", res.Body)
+			}
+			if tc.wantRecommendation == "" {
+				if got.Recommended != nil {
+					t.Errorf("unexpected recommendation: %+v", got.Recommended)
+				}
+			} else if got.Recommended == nil || got.Recommended.Name != tc.wantRecommendation {
+				t.Errorf("recommendation = %+v, want %s", got.Recommended, tc.wantRecommendation)
+			} else if tc.wantRecommendation == "ack-terway-hubble" && (got.Recommended.DocsURL != ackTerwayHubbleDocsURL ||
+				got.Recommended.HelmChart != nil || got.Recommended.InstallCommand != "") {
+				t.Errorf("expected ACK documentation and no in-app install: %+v", got.Recommended)
+			}
+			if tc.wantCNI != "terway" && res.Body.String() != upstream {
+				t.Errorf("non-Terway response was rewritten: %s", res.Body)
+			}
+			if strings.Contains(tc.detected, "Relay pending") && !strings.Contains(res.Body.String(), "Relay pending") {
+				t.Errorf("Hubble diagnostic was dropped: %s", res.Body)
+			}
+		})
+	}
+}
+
+func TestGatewaySessionAbsoluteLifetime(t *testing.T) {
+	gw, _, _ := testGatewayWithAdmins(t, "alice@example.com")
+	user := &pkgauth.User{Username: "alice@example.com"}
+	request := func(cluster string, cookies []*http.Cookie) *http.Request {
+		r := httptest.NewRequest("GET", "/c/"+cluster+"/api/pods", nil)
+		for _, c := range cookies {
+			if c.Value != "" {
+				r.AddCookie(c)
+			}
+		}
+		return r
+	}
+	// 已接近绝对到期，但仍可滑动。续期只能补到第一次认证的时限。
+	sid := newGatewaySessionID(time.Now().Add(-11*time.Hour - 30*time.Minute))
+	initial := pkgauth.CreateSessionCookie(user, sid, "", gw.secret, time.Minute, false)
+	res := doJSON(gw, request("alpha", initial))
+	if res.Code != http.StatusOK {
+		t.Fatalf("alpha status=%d: %s", res.Code, res.Body)
+	}
+	switched := request("beta", res.Result().Cookies())
+	if parsed := pkgauth.ParseSessionCookie(switched, gw.secret); parsed == nil || parsed.SID != sid || parsed.ExpiresAt.After(sessionDeadline(parsed)) || time.Until(parsed.ExpiresAt) < 25*time.Minute {
+		t.Fatalf("renewed session did not respect its absolute deadline: %+v", parsed)
+	}
+	if got := doJSON(gw, switched); got.Code != http.StatusOK {
+		t.Fatalf("cluster switch returned %d: %s", got.Code, got.Body)
+	}
+	v := pkgauth.CreateSessionCookie(user, newGatewaySessionID(time.Now().Add(-13*time.Hour)), "", gw.secret, time.Hour, false)
+	if got := doJSON(gw, request("beta", v)); got.Code != http.StatusUnauthorized {
+		t.Fatalf("absolutely expired cookie returned %d", got.Code)
+	}
+}
+
 func TestGatewayIdentityPassthrough(t *testing.T) {
-	gw, _, echoes := testGateway(t)
+	gw, _, echoes := testGatewayWithAdmins(t, "alice@example.com")
 
 	t.Run("injects session identity", func(t *testing.T) {
 		rec := httptest.NewRecorder()
@@ -703,6 +821,193 @@ func TestGatewayUnauthenticated(t *testing.T) {
 	})
 }
 
+func TestManagedClustersDuringUnreachableClusterReconcile(t *testing.T) {
+	gw, sup, _ := testGatewayWithAdmins(t, "alice@example.com")
+	const path = "/api/clusters?managed=1"
+	offline := ClusterRecord{Name: "offline", TimelineID: "offline-id", Kubeconfig: minimalKubeconfig, PrometheusHeader: "Bearer not-for-the-response"}
+	if err := sup.repo.AddCluster(offline); err != nil {
+		t.Fatal(err)
+	}
+	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release); <-done })
+	defer unblock()
+	var once sync.Once
+	sup.kubeClient = func(ClusterRecord) (kubernetes.Interface, error) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+		return nil, fmt.Errorf("cluster is unreachable")
+	}
+	go func() {
+		defer close(done)
+		sup.syncClusterRBAC(offline)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RBAC reconcile did not reach the cluster")
+	}
+
+	responses := make(chan *httptest.ResponseRecorder, 1)
+	go func() { responses <- doJSON(gw, sessionRequest(http.MethodGet, path)) }()
+	select {
+	case res := <-responses:
+		var rows []map[string]any
+		if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &rows) != nil || len(rows) != 3 {
+			t.Fatalf("managed clusters: %d %s", res.Code, res.Body)
+		}
+		row := rows[2]
+		if row["name"] != "offline" || row["ready"] != false || row["unavailable"] != true || row["url"] != nil || row["prometheusAuth"] != true || strings.Contains(res.Body.String(), "not-for-the-response") {
+			t.Fatalf("unexpected offline cluster row: %s", res.Body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("managed cluster list blocked on RBAC reconcile")
+	}
+
+	go func() { responses <- doJSON(gw, asyncRemovalRequest("offline")) }()
+	var receipt string
+	select {
+	case res := <-responses:
+		receipt = res.Header().Get("Location")
+		if res.Code != http.StatusAccepted || receipt == "" {
+			t.Fatalf("queue removal: %d %s", res.Code, res.Body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("removal request blocked on RBAC reconcile")
+	}
+	if res := doJSON(gw, asyncRemovalRequest("offline")); res.Code != http.StatusAccepted || res.Header().Get("Location") != receipt {
+		t.Fatalf("duplicate removal must return the same receipt: %d %s", res.Code, res.Body)
+	}
+	if res := doJSON(gw, sessionRequest(http.MethodGet, receipt)); res.Code != http.StatusAccepted {
+		t.Fatalf("removal finished while reconcile was blocked: %d %s", res.Code, res.Body)
+	}
+	if res := doJSON(gw, sessionRequestAs(http.MethodGet, receipt, "bob@example.com", "")); res.Code != http.StatusForbidden {
+		t.Fatalf("non-admin could read removal receipt: %d %s", res.Code, res.Body)
+	}
+	unblock()
+	res := waitForClusterRemoval(t, gw, receipt, 2*time.Second)
+	var result clusterRemovalResult
+	if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &result) != nil || result.Removed != "offline" || !result.RBACCleanupIncomplete {
+		t.Fatalf("removal must report incomplete remote cleanup: %d %s", res.Code, res.Body)
+	}
+	if res := doJSON(gw, sessionRequest(http.MethodGet, path)); res.Code != http.StatusOK || strings.Contains(res.Body.String(), `"offline"`) {
+		t.Fatalf("offline cluster still listed: %d %s", res.Code, res.Body)
+	}
+}
+
+func asyncRemovalRequest(name string) *http.Request {
+	r := sessionRequest(http.MethodDelete, "/api/clusters/"+name)
+	r.Header.Set("Prefer", "respond-async")
+	return r
+}
+
+func waitForClusterRemoval(t *testing.T, gw *gateway, receipt string, limit time.Duration) *httptest.ResponseRecorder {
+	t.Helper()
+	until := time.Now().Add(limit)
+	for time.Now().Before(until) {
+		res := doJSON(gw, sessionRequest(http.MethodGet, receipt))
+		if res.Code != http.StatusAccepted {
+			return res
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("cluster removal did not complete before the test deadline")
+	return nil
+}
+
+func TestClusterRemovalRemoteTimeout(t *testing.T) {
+	gw, sup, _ := testGatewayWithAdmins(t, "alice@example.com")
+	if err := sup.repo.AddCluster(ClusterRecord{Name: "offline", TimelineID: "offline-id"}); err != nil {
+		t.Fatal(err)
+	}
+	requests := make(chan string, 10)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.URL.Path
+		if strings.Contains(r.URL.Path, "/clusterrolebindings/") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`)
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	client, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL, Timeout: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup.kubeClient = func(ClusterRecord) (kubernetes.Interface, error) { return client, nil }
+	accepted := doJSON(gw, asyncRemovalRequest("offline"))
+	if accepted.Code != http.StatusAccepted || accepted.Header().Get("Location") == "" {
+		t.Fatalf("queue removal: %d %s", accepted.Code, accepted.Body)
+	}
+	res := waitForClusterRemoval(t, gw, accepted.Header().Get("Location"), removalRBACTimeout+2*time.Second)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"rbacCleanupIncomplete":true`) {
+		t.Fatalf("remote timeout did not produce a warning: %d %s", res.Code, res.Body)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("cleanup started more requests after exhausting its budget; got %d, want 2", len(requests))
+	}
+	if res := doJSON(gw, sessionRequest(http.MethodGet, "/api/clusters?managed=1")); res.Code != http.StatusOK || strings.Contains(res.Body.String(), `"offline"`) {
+		t.Fatalf("offline cluster still listed: %d %s", res.Code, res.Body)
+	}
+}
+
+type failedClusterDeleteRepo struct{ clusterRepo }
+
+func (failedClusterDeleteRepo) DeleteCluster(string) error {
+	return fmt.Errorf("timeline cleanup failed")
+}
+
+func TestClusterRemovalLocalFailureCanRetry(t *testing.T) {
+	gw, sup, _ := testGatewayWithAdmins(t, "alice@example.com")
+	repo := sup.repo
+	if err := repo.AddCluster(ClusterRecord{Name: "offline", TimelineID: "offline-id"}); err != nil {
+		t.Fatal(err)
+	}
+	sup.repo = failedClusterDeleteRepo{repo}
+	remove := func() *httptest.ResponseRecorder {
+		t.Helper()
+		res := doJSON(gw, asyncRemovalRequest("offline"))
+		if res.Code != http.StatusAccepted || res.Header().Get("Location") == "" {
+			t.Fatalf("queue removal: %d %s", res.Code, res.Body)
+		}
+		return waitForClusterRemoval(t, gw, res.Header().Get("Location"), 2*time.Second)
+	}
+	if res := remove(); res.Code != http.StatusInternalServerError || !strings.Contains(res.Body.String(), "timeline cleanup failed") {
+		t.Fatalf("expected local cleanup error: %d %s", res.Code, res.Body)
+	}
+	if rec, err := sup.clusterForRemoval("offline"); err != nil || !rec.Removing {
+		t.Fatalf("failed removal did not retain a retryable record: %v", err)
+	}
+	sup.repo = repo
+	if res := remove(); res.Code != http.StatusOK || strings.Contains(res.Body.String(), "rbacCleanupIncomplete") {
+		t.Fatalf("retry should remove the cluster without warning: %d %s", res.Code, res.Body)
+	}
+}
+
+func TestGatewayClusterManagementPage(t *testing.T) {
+	gw, _, _ := testGatewayWithAdmins(t, "alice@example.com")
+	page := doJSON(gw, sessionRequest(http.MethodGet, "/clusters"))
+	if page.Code != http.StatusOK || page.Header().Get("Location") != "" || !strings.Contains(page.Body.String(), `id="managed-list"`) {
+		t.Fatalf("management page must be served directly by the gateway: %d %s", page.Code, page.Body)
+	}
+	const path = "/api/clusters?managed=1"
+	for _, tc := range []struct {
+		request *http.Request
+		want    int
+	}{
+		{httptest.NewRequest(http.MethodGet, path, nil), http.StatusUnauthorized},
+		{sessionRequestAs(http.MethodGet, path, "bob@example.com", ""), http.StatusForbidden},
+		{sessionRequestAs(http.MethodDelete, "/api/clusters/alpha", "bob@example.com", ""), http.StatusForbidden},
+	} {
+		if res := doJSON(gw, tc.request); res.Code != tc.want {
+			t.Fatalf("%s %s: got %d, want %d: %s", tc.request.Method, tc.request.URL, res.Code, tc.want, res.Body)
+		}
+	}
+}
+
 // TestGatewayLanding covers the root redirect rule: remembered cluster wins,
 // unknown cookie falls back to the first cluster, and the post-login return
 // hop outranks both.
@@ -744,7 +1049,18 @@ func TestGatewayLanding(t *testing.T) {
 // runningSupervisor starts sup.run and waits until it is ready to spawn.
 func runningSupervisor(t *testing.T, cfg *Config, repo clusterRepo) *supervisor {
 	t.Helper()
+	return startTestSupervisor(t, newSupervisor(cfg, repo))
+}
+
+func runningSupervisorWithFakeKube(t *testing.T, cfg *Config, repo clusterRepo) (*supervisor, *fake.Clientset) {
+	t.Helper()
 	sup := newSupervisor(cfg, repo)
+	cs := fakeKube(sup)
+	return startTestSupervisor(t, sup), cs
+}
+
+func startTestSupervisor(t *testing.T, sup *supervisor) *supervisor {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go sup.run(ctx)
@@ -764,8 +1080,7 @@ func runningSupervisor(t *testing.T, cfg *Config, repo clusterRepo) *supervisor 
 
 func TestDynamicClusterLifecycle(t *testing.T) {
 	cfg := testConfig(t)
-	// Exact-port assertions below need a base nobody else holds — a live
-	// gateway on this machine may already occupy the default 9310 range.
+	// 从临时端口开始，避免依赖默认的 9310 端口段是否已被占用。
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -774,10 +1089,10 @@ func TestDynamicClusterLifecycle(t *testing.T) {
 	_ = ln.Close()
 	cfg.RadarBin = fakeRadarBin(t)
 	repo := newMemRepo()
-	sup := runningSupervisor(t, cfg, repo)
+	sup, _ := runningSupervisorWithFakeKube(t, cfg, repo)
 
 	rec := ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}
-	if err := sup.addCluster(rec); err != nil {
+	if err := sup.addCluster(t.Context(), rec); err != nil {
 		t.Fatalf("addCluster: %v", err)
 	}
 	// Persisted first, then spawned.
@@ -785,8 +1100,8 @@ func TestDynamicClusterLifecycle(t *testing.T) {
 		t.Fatalf("repo = %+v", recs)
 	}
 	c := sup.find("alpha")
-	if c == nil || c.port != cfg.ChildPortBase {
-		t.Fatalf("child = %+v, want port %d", c, cfg.ChildPortBase)
+	if c == nil || c.port < cfg.ChildPortBase || c.port >= cfg.ChildPortBase+1000 {
+		t.Fatalf("child = %+v, want a port in the configured range starting at %d", c, cfg.ChildPortBase)
 	}
 	if c.context != "ctx-one" {
 		t.Fatalf("resolved context = %q", c.context)
@@ -801,20 +1116,20 @@ func TestDynamicClusterLifecycle(t *testing.T) {
 		}
 	}
 
-	// Second cluster takes the next port; duplicate names are refused.
-	if err := sup.addCluster(ClusterRecord{Name: "beta", Kubeconfig: minimalKubeconfig, Context: "ctx-two"}); err != nil {
+	// 第二个子进程必须使用不同端口，但相邻端口可能已被占用。
+	if err := sup.addCluster(t.Context(), ClusterRecord{Name: "beta", Kubeconfig: minimalKubeconfig, Context: "ctx-two"}); err != nil {
 		t.Fatalf("addCluster beta: %v", err)
 	}
-	if b := sup.find("beta"); b == nil || b.port != cfg.ChildPortBase+1 || b.context != "ctx-two" {
-		t.Fatalf("beta = %+v", b)
+	if b := sup.find("beta"); b == nil || b.port == c.port || b.port < cfg.ChildPortBase || b.port >= cfg.ChildPortBase+1000 || b.context != "ctx-two" {
+		t.Fatalf("beta = %+v, want a distinct port from %d in the configured range and context ctx-two", b, c.port)
 	}
-	if err := sup.addCluster(rec); err == nil {
+	if err := sup.addCluster(t.Context(), rec); err == nil {
 		t.Fatal("duplicate add succeeded")
 	}
 
 	// Remove destroys the child, the record and the state dir.
 	dir := c.dir
-	if err := sup.removeCluster("alpha"); err != nil {
+	if _, err := sup.removeCluster("alpha"); err != nil {
 		t.Fatalf("removeCluster: %v", err)
 	}
 	if sup.find("alpha") != nil {
@@ -826,7 +1141,7 @@ func TestDynamicClusterLifecycle(t *testing.T) {
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("state dir survived: %v", err)
 	}
-	if err := sup.removeCluster("alpha"); err == nil {
+	if _, err := sup.removeCluster("alpha"); err == nil {
 		t.Fatal("removing unknown cluster succeeded")
 	}
 }
@@ -839,7 +1154,7 @@ func TestSpawnFailureRollsBackRecord(t *testing.T) {
 	// A kubeconfig that parses but has no usable context fails spawn after
 	// the record was persisted — the record must not survive.
 	bad := strings.Replace(minimalKubeconfig, "current-context: ctx-one", "current-context: \"\"", 1)
-	if err := sup.addCluster(ClusterRecord{Name: "alpha", Kubeconfig: bad}); err == nil {
+	if err := sup.addCluster(t.Context(), ClusterRecord{Name: "alpha", Kubeconfig: bad}); err == nil {
 		t.Fatal("expected spawn failure")
 	}
 	if recs, _ := repo.ListClusters(); len(recs) != 0 {
@@ -868,8 +1183,8 @@ func TestTimelineDSNPassedToChildren(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.RadarBin = fakeRadarBin(t)
 	cfg.PostgresDSN = "postgres://radar:radar@127.0.0.1:55432/radar"
-	sup := runningSupervisor(t, cfg, newMemRepo())
-	if err := sup.addCluster(ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}); err != nil {
+	sup, _ := runningSupervisorWithFakeKube(t, cfg, newMemRepo())
+	if err := sup.addCluster(t.Context(), ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}); err != nil {
 		t.Fatal(err)
 	}
 	c := sup.find("alpha")
@@ -952,10 +1267,10 @@ func TestPrometheusConnectionPassedToChildren(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.RadarBin = fakeRadarBin(t)
 	repo := newMemRepo()
-	sup := runningSupervisor(t, cfg, repo)
+	sup, _ := runningSupervisorWithFakeKube(t, cfg, repo)
 
 	t.Run("empty keeps auto-discovery", func(t *testing.T) {
-		if err := sup.addCluster(ClusterRecord{Name: "auto", Kubeconfig: minimalKubeconfig}); err != nil {
+		if err := sup.addCluster(t.Context(), ClusterRecord{Name: "auto", Kubeconfig: minimalKubeconfig}); err != nil {
 			t.Fatal(err)
 		}
 		for _, arg := range sup.find("auto").cmdArgs {
@@ -970,7 +1285,7 @@ func TestPrometheusConnectionPassedToChildren(t *testing.T) {
 			Name: "manual", Kubeconfig: minimalKubeconfig,
 			PrometheusURL: "http://prom.monitoring:9090", PrometheusHeader: "Basic dXNlcjpwYXNz",
 		}
-		if err := sup.addCluster(rec); err != nil {
+		if err := sup.addCluster(t.Context(), rec); err != nil {
 			t.Fatal(err)
 		}
 		c := sup.find("manual")
@@ -999,7 +1314,7 @@ func TestPrometheusConnectionPassedToChildren(t *testing.T) {
 	})
 
 	t.Run("header without url refused", func(t *testing.T) {
-		err := sup.addCluster(ClusterRecord{Name: "bad", Kubeconfig: minimalKubeconfig, PrometheusHeader: "Basic x"})
+		err := sup.addCluster(t.Context(), ClusterRecord{Name: "bad", Kubeconfig: minimalKubeconfig, PrometheusHeader: "Basic x"})
 		if err == nil || !strings.Contains(err.Error(), "requires a prometheus URL") {
 			t.Fatalf("err = %v", err)
 		}
@@ -1022,14 +1337,14 @@ func TestUpdateClusterPrometheus(t *testing.T) {
 	_ = ln.Close()
 	cfg.RadarBin = fakeRadarBin(t)
 	repo := newMemRepo()
-	sup := runningSupervisor(t, cfg, repo)
-	fakeKube(sup)
+	_ = repo.AddAdmin("alice@example.com")
+	sup, _ := runningSupervisorWithFakeKube(t, cfg, repo)
 	gw, err := newGateway(sup, cfg.AuthSecret, 4*time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if err := sup.addCluster(ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}); err != nil {
+	if err := sup.addCluster(t.Context(), ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}); err != nil {
 		t.Fatal(err)
 	}
 	port := sup.find("alpha").port
@@ -1097,7 +1412,7 @@ func TestUpdateClusterPrometheus(t *testing.T) {
 		if rec := patch(`{"prometheusUrl":"http://prom:9090","prometheusHeader":"Basic secret-value"}`); rec.Code != 200 {
 			t.Fatalf("code = %d", rec.Code)
 		}
-		// alice bootstrapped as admin via the first patch: full view.
+		// The pre-provisioned admin sees connection details.
 		rec := httptest.NewRecorder()
 		gw.ServeHTTP(rec, sessionRequest("GET", "/api/clusters"))
 		if strings.Contains(rec.Body.String(), "secret-value") {
@@ -1148,14 +1463,14 @@ func TestUpdateClusterPrometheusScope(t *testing.T) {
 	_ = ln.Close()
 	cfg.RadarBin = fakeRadarBin(t)
 	repo := newMemRepo()
-	sup := runningSupervisor(t, cfg, repo)
-	fakeKube(sup)
+	_ = repo.AddAdmin("alice@example.com")
+	sup, _ := runningSupervisorWithFakeKube(t, cfg, repo)
 	gw, err := newGateway(sup, cfg.AuthSecret, 4*time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if err := sup.addCluster(ClusterRecord{
+	if err := sup.addCluster(t.Context(), ClusterRecord{
 		Name: "alpha", Kubeconfig: minimalKubeconfig,
 		PrometheusURL: "http://prom.monitoring:9090", PrometheusSingleCluster: true,
 	}); err != nil {
@@ -1277,13 +1592,13 @@ func TestUpdateClusterKubeconfig(t *testing.T) {
 	_ = ln.Close()
 	cfg.RadarBin = fakeRadarBin(t)
 	repo := newMemRepo()
-	sup := runningSupervisor(t, cfg, repo)
-	fakeKube(sup)
+	_ = repo.AddAdmin("alice@example.com")
+	sup, _ := runningSupervisorWithFakeKube(t, cfg, repo)
 	gw, err := newGateway(sup, cfg.AuthSecret, 4*time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sup.addCluster(ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}); err != nil {
+	if err := sup.addCluster(t.Context(), ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}); err != nil {
 		t.Fatal(err)
 	}
 	port := sup.find("alpha").port
@@ -1364,19 +1679,18 @@ func TestClusterListRedactedForNonAdmins(t *testing.T) {
 	cfg.RadarBin = fakeRadarBin(t)
 	repo := newMemRepo()
 	_ = repo.AddAdmin("alice@example.com")
-	sup := runningSupervisor(t, cfg, repo)
-	fakeKube(sup)
+	sup, _ := runningSupervisorWithFakeKube(t, cfg, repo)
 	gw, err := newGateway(sup, cfg.AuthSecret, 4*time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sup.addCluster(ClusterRecord{
+	if err := sup.addCluster(t.Context(), ClusterRecord{
 		Name: "alpha", Kubeconfig: minimalKubeconfig,
 		PrometheusURL: "http://prom.monitoring:9090", PrometheusHeader: "Basic secret-value",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := sup.addCluster(ClusterRecord{Name: "beta", Kubeconfig: minimalKubeconfig}); err != nil {
+	if err := sup.addCluster(t.Context(), ClusterRecord{Name: "beta", Kubeconfig: minimalKubeconfig}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1598,11 +1912,127 @@ func TestChildResponseRedaction(t *testing.T) {
 	})
 
 	t.Run("other paths untouched", func(t *testing.T) {
-		code, body := get("bob@example.com", "/api/topology")
+		code, body := get("bob@example.com", "/api/resources/pods/shop")
 		if code != 200 || string(body) != "alpha" {
 			t.Fatalf("code = %d body = %q", code, body)
 		}
 	})
+}
+
+func TestClusterAdoptionPreflight(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.RadarBin = fakeRadarBin(t)
+	repo := newMemRepo()
+	_ = repo.AddAdmin("alice@example.com")
+	sup := newSupervisor(cfg, repo)
+	var syncClients atomic.Int32
+	cs := fake.NewSimpleClientset()
+	sup.kubeClient = func(rec ClusterRecord) (kubernetes.Interface, error) {
+		if rec.TimelineID == "" {
+			return kubeClientFor(rec)
+		}
+		syncClients.Add(1)
+		return cs, nil
+	}
+	startTestSupervisor(t, sup)
+	gw, err := newGateway(sup, cfg.AuthSecret, 4*time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var apiStatus atomic.Int32
+	var probes atomic.Int32
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probes.Add(1)
+		if r.Method != http.MethodGet || r.URL.Path != "/apis/rbac.authorization.k8s.io/v1/rolebindings" ||
+			r.URL.Query().Get("labelSelector") != managedByLabel+"="+managedByValue || r.URL.Query().Get("limit") != "1" {
+			t.Errorf("unexpected probe: %s %s", r.Method, r.URL)
+		}
+		if r.Header.Get("Authorization") != "Bearer abc" {
+			t.Error("probe did not use the submitted kubeconfig credentials")
+		}
+		if records, _ := repo.ListClusters(); len(records) != 0 {
+			t.Error("cluster persisted before probe completed")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch status := int(apiStatus.Load()); status {
+		case http.StatusOK:
+			_, _ = io.WriteString(w, `{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBindingList","items":[]}`)
+		case http.StatusGatewayTimeout:
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(status)
+			_, _ = fmt.Fprintf(w, `{"apiVersion":"v1","kind":"Status","status":"Failure","code":%d,"message":"upstream private detail"}`, status)
+		}
+	}))
+	defer api.Close()
+	offline := httptest.NewServer(http.NotFoundHandler())
+	offline.Close()
+	post := func(server string) *httptest.ResponseRecorder {
+		kubeconfig := strings.Replace(minimalKubeconfig, `server: "https://one.example.com"`,
+			fmt.Sprintf("server: %q, insecure-skip-tls-verify: true", api.URL+"/wrong-context"), 1)
+		kubeconfig = strings.Replace(kubeconfig, `server: "https://two.example.com"`,
+			fmt.Sprintf("server: %q, insecure-skip-tls-verify: true", server), 1)
+		body := fmt.Sprintf(`{"name":"alpha","kubeconfig":%q,"context":"ctx-two","params":{"disable-exec":"true"}}`, kubeconfig)
+		return doJSON(gw, sessionRequestAs(http.MethodPost, "/api/clusters", "alice@example.com", body))
+	}
+	for _, tc := range []struct {
+		name       string
+		upstream   int
+		wantStatus int
+		wantError  adoptionProbeError
+	}{
+		{"unreachable", 0, http.StatusBadGateway, adoptionUnreachable},
+		{"invalid credentials", http.StatusUnauthorized, http.StatusUnprocessableEntity, adoptionUnauthorized},
+		{"missing rolebinding permission", http.StatusForbidden, http.StatusUnprocessableEntity, adoptionForbidden},
+		{"timeout", http.StatusGatewayTimeout, http.StatusGatewayTimeout, adoptionTimedOut},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			apiStatus.Store(int32(tc.upstream))
+			server := api.URL
+			if tc.upstream == 0 {
+				server = offline.URL
+			}
+			// 即使已纳管集群正在对账，失败的预检也不等生命周期锁。
+			sup.lifecycleMu.Lock()
+			defer sup.lifecycleMu.Unlock()
+			result := make(chan *httptest.ResponseRecorder, 1)
+			go func() { result <- post(server) }()
+			select {
+			case rec := <-result:
+				if rec.Code != tc.wantStatus || strings.TrimSpace(rec.Body.String()) != tc.wantError.Error() {
+					t.Fatalf("code = %d, body = %q", rec.Code, rec.Body.String())
+				}
+			case <-time.After(adoptionProbeTimeout + 2*time.Second):
+				t.Fatal("probe waited for the lifecycle lock or exceeded its deadline")
+			}
+			if records, _ := repo.ListClusters(); len(records) != 0 {
+				t.Fatal("rejected cluster was persisted")
+			}
+			if params, _ := repo.ListClusterParams("alpha"); len(params) != 0 {
+				t.Fatal("rejected cluster's parameters were persisted")
+			}
+			if sup.find("alpha") != nil || syncClients.Load() != 0 {
+				t.Fatal("rejected cluster was started or reconciled")
+			}
+			if _, err := os.Stat(filepath.Join(cfg.StateDir, "alpha")); !os.IsNotExist(err) {
+				t.Fatalf("rejected cluster left a state directory: %v", err)
+			}
+		})
+	}
+	apiStatus.Store(http.StatusOK)
+	rec := post(api.URL)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("retry code = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if records, _ := repo.ListClusters(); len(records) != 1 || records[0].Context != "ctx-two" || records[0].TimelineID == "" {
+		t.Fatal("successful retry did not persist the selected cluster and context")
+	}
+	if c := sup.find("alpha"); c == nil || c.context != "ctx-two" || syncClients.Load() == 0 {
+		t.Fatal("successful retry did not spawn and reconcile the selected cluster")
+	}
+	if n := probes.Load(); n != 4 {
+		t.Fatalf("want one HTTP probe per reachable request, got %d", n)
+	}
 }
 
 func TestManagementAPI(t *testing.T) {
@@ -1610,8 +2040,8 @@ func TestManagementAPI(t *testing.T) {
 	cfg.RadarBin = fakeRadarBin(t)
 	cfg.AuthSecret = "test-secret"
 	repo := newMemRepo()
-	sup := runningSupervisor(t, cfg, repo)
-	fakeKube(sup) // adoption syncs admin RBAC; keep it off the network
+	_ = repo.AddAdmin("alice@example.com")
+	sup, _ := runningSupervisorWithFakeKube(t, cfg, repo) // adoption syncs admin RBAC; keep it off the network
 	gw, err := newGateway(sup, cfg.AuthSecret, 4*time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1620,7 +2050,7 @@ func TestManagementAPI(t *testing.T) {
 		r := httptest.NewRequest("POST", "/api/clusters", strings.NewReader(body))
 		if authenticated {
 			user := &pkgauth.User{Username: "alice@example.com"}
-			for _, c := range pkgauth.CreateSessionCookie(user, pkgauth.NewSessionID(), "", cfg.AuthSecret, time.Hour, false) {
+			for _, c := range pkgauth.CreateSessionCookie(user, newGatewaySessionID(time.Now()), "", cfg.AuthSecret, time.Hour, false) {
 				r.AddCookie(c)
 			}
 		}
@@ -1707,7 +2137,9 @@ func TestManagementAPI(t *testing.T) {
 
 func TestGatewayChildDown(t *testing.T) {
 	cfg := testConfig(t)
-	sup := newSupervisor(cfg, newMemRepo())
+	repo := newMemRepo()
+	_ = repo.AddAdmin("alice@example.com")
+	sup := newSupervisor(cfg, repo)
 	// A child whose port has nothing listening: proxy must answer 502.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

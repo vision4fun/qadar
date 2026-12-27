@@ -3,20 +3,46 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	kubetesting "k8s.io/client-go/testing"
 
 	pkgauth "github.com/skyhook-io/radar/pkg/auth"
 )
 
 // --- memRepo authorization methods (mirror pgStore semantics) --------------
+
+func (m *memRepo) ProjectOpsNamespaces(_ context.Context, cluster, username string) (map[string]bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]bool)
+	for _, member := range m.members {
+		if member.Cluster != cluster || member.Username != username || member.Role != roleOps {
+			continue
+		}
+		for _, target := range m.projectNS {
+			if target.cluster == cluster && target.project == member.Project {
+				out[target.namespace] = true
+			}
+		}
+	}
+	return out, nil
+}
 
 func (m *memRepo) TouchUser(username string) error {
 	m.mu.Lock()
@@ -353,9 +379,41 @@ func (m *memRepo) GrantsFingerprint() (string, error) {
 	return b.String(), nil
 }
 
-func (m *memRepo) ReconcileSSOMemberships(username string, desired map[[2]string]string) (bool, error) {
+func (m *memRepo) IdentityGroups(username string) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	groups, ok := m.identities[username]
+	if !ok || m.disabled[username] {
+		return nil, sql.ErrNoRows
+	}
+	return append([]string(nil), groups...), nil
+}
+
+func (m *memRepo) SetUserDisabled(username string, disabled bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.disabled[username] = disabled
+	return nil
+}
+
+func (m *memRepo) RecordLogin(username string, groups []string, desired map[[2]string]string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.disabled[username] {
+		return false, sql.ErrNoRows
+	}
+	m.users[username] = true
+	m.identities[username] = append([]string(nil), groups...)
+	if desired == nil {
+		return false, nil
+	}
+	for key := range desired {
+		if rec, ok := m.recs[key[0]]; !ok || rec.Removing {
+			delete(desired, key)
+		} else if !m.hasProjectLocked(key[0], key[1]) {
+			m.projects = append(m.projects, Project{Cluster: key[0], Name: key[1], Description: "auto-created from SSO group"})
+		}
+	}
 	current := map[[2]string]string{}
 	for _, mem := range m.members {
 		if mem.Username == username && mem.Source == sourceSSO {
@@ -508,9 +566,235 @@ func grantTestSetup(t *testing.T) (*supervisor, *memRepo, *fake.Clientset) {
 	cfg.RadarBin = fakeRadarBin(t)
 	repo := newMemRepo()
 	_ = repo.AddCluster(ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig})
-	sup := runningSupervisor(t, cfg, repo)
-	cs := fakeKube(sup)
+	sup, cs := runningSupervisorWithFakeKube(t, cfg, repo)
 	return sup, repo, cs
+}
+
+func TestOpsBindingRequiresProtectedNamespace(t *testing.T) {
+	repo := newMemRepo()
+	sup := newSupervisor(testConfig(t), repo)
+	cs := fakeKube(sup)
+	rec := ClusterRecord{Name: "alpha"}
+	if err := repo.AddCluster(rec); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	nss := cs.CoreV1().Namespaces()
+	bindings := cs.RbacV1().RoleBindings("shop")
+	ns := protectedNamespace("shop")
+	delete(ns.Labels, psaEnforceLabel)
+	if _, err := nss.Create(ctx, ns, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	const first = "old@example.com"
+	const next = "new@example.com"
+	if err := repo.SetUserNamespace(first, rec.Name, ns.Name, roleOps); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.syncGrantBindings(rec); err != errOpsPSAPending {
+		t.Fatalf("未启用 PodSecurity 应进入待生效状态: %v", err)
+	}
+	sup.syncClusterRBAC(rec)
+	sup.mu.Lock()
+	_, pending := sup.adminSyncPending[rec.Name]
+	sup.mu.Unlock()
+	if !pending {
+		t.Fatal("运维授权待生效应保留后台复查")
+	}
+	if _, err := bindings.Get(ctx, opsBindingName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("unexpected binding: %v", err)
+	}
+	if _, err := bindings.Get(ctx, ackOpsRBACName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("PSA 拦截时不应授予 ACK 权限: %v", err)
+	}
+	// The refused ops subject keeps read access via the view binding.
+	if ro, err := bindings.Get(ctx, readonlyBindingName, metav1.GetOptions{}); err != nil || len(ro.Subjects) != 1 || ro.Subjects[0].Name != first || ro.RoleRef.Name != "view" {
+		t.Fatalf("ops fallback to readonly missing: %v, %v", ro, err)
+	}
+	setLevel := func(level string) {
+		t.Helper()
+		current, err := nss.Get(ctx, ns.Name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		current.Labels[psaEnforceLabel] = level
+		if _, err := nss.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setLevel("restricted")
+	sup.retryPendingAdminSync()
+	sup.mu.Lock()
+	_, pending = sup.adminSyncPending[rec.Name]
+	sup.mu.Unlock()
+	if pending {
+		t.Fatal("启用 PodSecurity 后应清除待生效状态")
+	}
+	if current, err := nss.Get(ctx, ns.Name, metav1.GetOptions{}); err != nil || current.Labels[psaEnforceLabel] != "restricted" {
+		t.Fatalf("restricted label changed: %v, %v", current, err)
+	}
+	if b, err := bindings.Get(ctx, opsBindingName, metav1.GetOptions{}); err != nil || len(b.Subjects) != 1 || b.Subjects[0].Name != first {
+		t.Fatalf("ops did not land once restricted: %v, %v", b, err)
+	}
+	if _, err := bindings.Get(ctx, readonlyBindingName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("readonly fallback survived after ops landed: %v", err)
+	}
+	if b, err := bindings.Get(ctx, ackOpsRBACName, metav1.GetOptions{}); err != nil || len(b.Subjects) != 1 || b.Subjects[0].Name != first {
+		t.Fatalf("restricted 命名空间未授予 ACK 权限: %v, %v", b, err)
+	}
+	setLevel("privileged")
+	if err := sup.syncGrantBindings(rec); err == nil {
+		t.Fatal("未报告 PSA 降级")
+	}
+	if b, err := bindings.Get(ctx, opsBindingName, metav1.GetOptions{}); err != nil || len(b.Subjects) != 1 || b.Subjects[0].Name != first {
+		t.Fatalf("不应改变存量 edit 行为: %v, %v", b, err)
+	}
+	if _, err := bindings.Get(ctx, ackOpsRBACName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("PSA 降级后 ACK 权限未收回: %v", err)
+	}
+	if err := repo.RemoveUserNamespace(first, rec.Name, ns.Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetUserNamespace(next, rec.Name, ns.Name, roleOps); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.syncGrantBindings(rec); err == nil {
+		t.Fatal("unprotected namespace not reported after downgrade")
+	}
+	if _, err := bindings.Get(ctx, opsBindingName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("revoked or newly granted ops remained: %v", err)
+	}
+	if ro, err := bindings.Get(ctx, readonlyBindingName, metav1.GetOptions{}); err != nil || len(ro.Subjects) != 1 || ro.Subjects[0].Name != next {
+		t.Fatalf("readonly fallback after downgrade = %v, %v", ro, err)
+	}
+	setLevel(psaBaseline)
+	if err := sup.syncGrantBindings(rec); err != nil {
+		t.Fatal(err)
+	}
+	binding, err := bindings.Get(ctx, opsBindingName, metav1.GetOptions{})
+	if err != nil || len(binding.Subjects) != 1 || binding.Subjects[0].Name != next {
+		t.Fatalf("binding did not converge once protected: %v, %v", binding, err)
+	}
+	if _, err := bindings.Get(ctx, readonlyBindingName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("readonly fallback survived after baseline: %v", err)
+	}
+	readErr := errors.New("namespace lookup failed")
+	cs.PrependReactor("get", "namespaces", func(kubetesting.Action) (bool, runtime.Object, error) {
+		return true, nil, readErr
+	})
+	if err := sup.syncGrantBindings(rec); !errors.Is(err, readErr) {
+		t.Fatalf("真实的集群读取错误不应当作待生效状态静默处理: %v", err)
+	}
+}
+
+// TestOpsGateUpgradeNeverShrinks reproduces the reported bug: a user holding
+// readonly on an unprotected namespace is upgraded to ops. The PSA gate
+// refuses ops there, but the user must keep read access (view) rather than
+// lose the namespace entirely. A grandfathered ops subject on the same
+// namespace stays ops while the newcomer falls back to readonly.
+func TestOpsGateUpgradeNeverShrinks(t *testing.T) {
+	repo := newMemRepo()
+	sup := newSupervisor(testConfig(t), repo)
+	cs := fakeKube(sup)
+	rec := ClusterRecord{Name: "alpha"}
+	if err := repo.AddCluster(rec); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	nss := cs.CoreV1().Namespaces()
+	bindings := cs.RbacV1().RoleBindings("shop")
+	ns := protectedNamespace("shop")
+	delete(ns.Labels, psaEnforceLabel) // unprotected, like a pre-existing ns
+	if _, err := nss.Create(ctx, ns, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	const user = "nieziteng@example.com"
+	// Starts readonly: the view binding lands (readonly has no PSA gate).
+	if err := repo.SetUserNamespace(user, rec.Name, ns.Name, roleReadonly); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.syncGrantBindings(rec); err != nil {
+		t.Fatal(err)
+	}
+	if ro, err := bindings.Get(ctx, readonlyBindingName, metav1.GetOptions{}); err != nil || len(ro.Subjects) != 1 || ro.Subjects[0].Name != user {
+		t.Fatalf("initial readonly binding = %v, %v", ro, err)
+	}
+	// Upgrade to ops on the unprotected namespace: ops is refused, but the
+	// user keeps view — reach must not shrink to zero.
+	if err := repo.SetUserNamespace(user, rec.Name, ns.Name, roleOps); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.syncGrantBindings(rec); err == nil {
+		t.Fatal("unprotected namespace not reported")
+	}
+	if _, err := bindings.Get(ctx, opsBindingName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("ops landed on unprotected namespace: %v", err)
+	}
+	if ro, err := bindings.Get(ctx, readonlyBindingName, metav1.GetOptions{}); err != nil || len(ro.Subjects) != 1 || ro.Subjects[0].Name != user {
+		t.Fatalf("upgrade shrank reach to nothing: %v, %v", ro, err)
+	}
+	// Once the namespace is protected, ops lands and the fallback disappears.
+	current, err := nss.Get(ctx, ns.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.Labels[psaEnforceLabel] = psaBaseline
+	if _, err := nss.Update(ctx, current, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.syncGrantBindings(rec); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := bindings.Get(ctx, opsBindingName, metav1.GetOptions{}); err != nil || len(b.Subjects) != 1 || b.Subjects[0].Name != user {
+		t.Fatalf("ops did not converge once protected: %v, %v", b, err)
+	}
+	if _, err := bindings.Get(ctx, readonlyBindingName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("readonly fallback survived after ops landed: %v", err)
+	}
+}
+
+// A cluster opted out of the gate (OpsPSAExempt) lands ops in any namespace,
+// with no read-only fallback and no gated-namespace annotation.
+func TestOpsGateExemptLandsAnywhere(t *testing.T) {
+	repo := newMemRepo()
+	sup := newSupervisor(testConfig(t), repo)
+	cs := fakeKube(sup)
+	rec := ClusterRecord{Name: "alpha", OpsPSAExempt: true}
+	if err := repo.AddCluster(rec); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	nss := cs.CoreV1().Namespaces()
+	bindings := cs.RbacV1().RoleBindings("shop")
+	ns := protectedNamespace("shop")
+	delete(ns.Labels, psaEnforceLabel) // unprotected, like a pre-existing ns
+	if _, err := nss.Create(ctx, ns, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	const user = "ops@example.com"
+	if err := repo.SetUserNamespace(user, rec.Name, ns.Name, roleOps); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.syncGrantBindings(rec); err != nil {
+		t.Fatalf("exempt cluster still reported the gate: %v", err)
+	}
+	if b, err := bindings.Get(ctx, opsBindingName, metav1.GetOptions{}); err != nil || len(b.Subjects) != 1 || b.Subjects[0].Name != user {
+		t.Fatalf("ops did not land on the unprotected namespace while exempt: %v, %v", b, err)
+	}
+	if _, err := bindings.Get(ctx, readonlyBindingName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("unexpected read-only fallback while exempt: %v", err)
+	}
+	if b, err := bindings.Get(ctx, ackOpsRBACName, metav1.GetOptions{}); err != nil || len(b.Subjects) != 1 || b.Subjects[0].Name != user {
+		t.Fatalf("已有 PSA 豁免应同样适用于 ACK 补权: %v, %v", b, err)
+	}
+	grants, err := repo.EffectiveGrants(rec.Name)
+	if err != nil || len(grants) != 1 {
+		t.Fatalf("grants = %+v, err = %v", grants, err)
+	}
+	sup.annotateGatedOps(ctx, rec, grants)
+	if grants[0].Gated {
+		t.Fatalf("exempt cluster reported gated grant: %+v", grants[0])
+	}
 }
 
 func TestGrantRBACSync(t *testing.T) {
@@ -578,13 +862,347 @@ func TestGrantRBACSync(t *testing.T) {
 	}
 
 	// Cluster removal cleans every owned binding.
-	sup.cleanupGrantBindings(rec[0])
+	if err := cleanupGrantBindings(context.Background(), cs, rec[0].Name); err != nil {
+		t.Fatal(err)
+	}
 	list, err := cs.RbacV1().RoleBindings("").List(context.Background(), metav1.ListOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(list.Items) != 0 {
 		t.Fatalf("bindings survived cleanup: %+v", list.Items)
+	}
+}
+
+func TestIngressClassReaderScopeAndLifecycle(t *testing.T) {
+	ctx := context.Background()
+	repo := newMemRepo()
+	sup := newSupervisor(testConfig(t), repo)
+	cs := fakeKube(sup)
+	rec := ClusterRecord{Name: "alpha"}
+	const ops = "ops@example.com"
+	const viewer = "viewer@example.com"
+	for _, err := range []error{
+		repo.AddCluster(rec),
+		repo.AddCluster(ClusterRecord{Name: "beta"}),
+		repo.SetUserNamespace(ops, "alpha", "shop", roleOps),
+		repo.SetUserNamespace(ops, "alpha", "logs", roleReadonly),
+		repo.SetUserNamespace(viewer, "alpha", "shop", roleReadonly),
+		repo.SetUserNamespace("other-cluster@example.com", "beta", "shop", roleOps),
+		repo.AddAdmin("root@example.com"),
+		repo.SetUserNamespace("root@example.com", "alpha", "shop", roleOps),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	sync := func() {
+		t.Helper()
+		if err := sup.syncGrantBindings(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rbac := cs.RbacV1()
+	assertReaders := func(users ...string) {
+		t.Helper()
+		binding, err := rbac.ClusterRoleBindings().Get(ctx, ingressClassReader, metav1.GetOptions{})
+		if len(users) == 0 {
+			if !apierrors.IsNotFound(err) {
+				t.Fatalf("不应存在 IngressClass 读绑定: %v, %v", binding, err)
+			}
+			return
+		}
+		want := make([]rbacv1.Subject, 0, len(users))
+		for _, name := range users {
+			want = append(want, rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: name})
+		}
+		ref := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: ingressClassReader}
+		if err != nil || binding.RoleRef != ref || !reflect.DeepEqual(binding.Subjects, want) {
+			t.Fatalf("IngressClass 读绑定 = %v, %v; 预期主体 %v", binding, err, want)
+		}
+	}
+	sync()
+	assertReaders(ops, viewer)
+	role, err := rbac.ClusterRoles().Get(ctx, ingressClassReader, metav1.GetOptions{})
+	wantRules := []rbacv1.PolicyRule{{APIGroups: []string{"networking.k8s.io"}, Resources: []string{"ingressclasses"}, Verbs: []string{"list"}}}
+	if err != nil || role.AggregationRule != nil || !reflect.DeepEqual(role.Rules, wantRules) {
+		t.Fatalf("IngressClass 角色只能 list: %v, %v", role, err)
+	}
+	if err := repo.RemoveUserNamespace(ops, rec.Name, "shop"); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	assertReaders(ops, viewer)
+	if err := repo.RemoveUserNamespace(ops, rec.Name, "logs"); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟角色被误删；重建时不得恢复绑定中的旧主体。
+	if err := rbac.ClusterRoles().Delete(ctx, ingressClassReader, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	assertReaders(viewer)
+	if err := repo.RemoveUserNamespace(viewer, rec.Name, "shop"); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	assertReaders()
+	if err := repo.SetUserNamespace(viewer, rec.Name, "shop", roleReadonly); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	assertReaders(viewer)
+	if err := sup.cleanupClusterRBAC(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	assertReaders()
+	if _, err := rbac.ClusterRoles().Get(ctx, ingressClassReader, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("卸载集群后自有 IngressClass 角色未删除: %v", err)
+	}
+}
+
+func TestIngressClassReaderDoesNotAdoptForeignRBAC(t *testing.T) {
+	for _, variant := range []string{"foreign-role", "foreign-binding", "dangling-reference"} {
+		t.Run(variant, func(t *testing.T) {
+			ctx := context.Background()
+			ref := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: ingressClassReader}
+			foreign := &rbacv1.ClusterRoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: ingressClassReader},
+				RoleRef:    ref,
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "external"}},
+			}
+			var cs *fake.Clientset
+			if variant == "foreign-role" {
+				cs = fake.NewSimpleClientset(&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: ingressClassReader}, Rules: ingressClassReaderRules()})
+			} else {
+				if variant == "dangling-reference" {
+					foreign.Name = "external-readers"
+				}
+				cs = fake.NewSimpleClientset(foreign)
+			}
+			subjects := []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "viewer@example.com"}}
+			if err := reconcileIngressClassReaders(ctx, cs, subjects); err == nil {
+				t.Fatal("对账未拒绝外部对象")
+			}
+			if err := cleanupIngressClassReaderRBAC(ctx, cs, "alpha"); err != nil {
+				t.Fatal(err)
+			}
+			for _, action := range cs.Actions() {
+				if action.GetVerb() != "get" && action.GetVerb() != "list" {
+					t.Fatalf("对账或卸载修改了外部 RBAC: %+v", action)
+				}
+			}
+		})
+	}
+}
+
+func TestACKOpsRBACScopeAndLifecycle(t *testing.T) {
+	ctx := context.Background()
+	repo := newMemRepo()
+	sup := newSupervisor(testConfig(t), repo)
+	cs := fakeKube(sup)
+	rec := ClusterRecord{Name: "alpha"}
+	if err := repo.AddCluster(rec); err != nil {
+		t.Fatal(err)
+	}
+	const ops = "ops@example.com"
+	const readonly = "readonly@example.com"
+	setGrant := func(user, ns, role string) {
+		t.Helper()
+		if err := repo.SetUserNamespace(user, rec.Name, ns, role); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setGrant(ops, "shop", roleOps)
+	setGrant(readonly, "shop", roleReadonly)
+	setGrant(ops, "logs", roleReadonly)
+	setGrant(ops, "batch", roleOps)
+	sync := func() {
+		t.Helper()
+		if err := sup.syncGrantBindings(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sync()
+	rbac := cs.RbacV1()
+	role, err := rbac.ClusterRoles().Get(ctx, ackOpsRBACName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRules := []rbacv1.PolicyRule{
+		{APIGroups: []string{"scheduling.alibabacloud.com"}, Resources: []string{"resourcepolicies"}, Verbs: []string{"get", "list", "create", "patch"}},
+		{APIGroups: []string{"autoscaling.alibabacloud.com"}, Resources: []string{"cronhorizontalpodautoscalers", "advancedhorizontalpodautoscalers"}, Verbs: []string{"get", "list", "create", "patch", "delete"}},
+	}
+	if role.AggregationRule != nil || !reflect.DeepEqual(role.Labels, map[string]string{managedByLabel: managedByValue}) || !reflect.DeepEqual(role.Rules, wantRules) {
+		t.Fatalf("ACK 角色超出预期资源或权限范围: %+v", role)
+	}
+	clusterBindings, err := rbac.ClusterRoleBindings().List(ctx, metav1.ListOptions{})
+	if err != nil || len(clusterBindings.Items) != 1 || clusterBindings.Items[0].RoleRef.Name != ingressClassReader {
+		t.Fatalf("除 IngressClass 读权限外，ACK 扩展不应创建集群级绑定: %+v, %v", clusterBindings, err)
+	}
+	for _, action := range cs.Actions() {
+		switch action.GetResource().Resource {
+		case "clusterroles":
+			if action.GetVerb() != "get" && action.GetVerb() != "create" {
+				t.Fatalf("不应修改内置角色: %+v", action)
+			}
+		}
+	}
+	wantBinding := func(ns string, users ...string) {
+		t.Helper()
+		binding, err := rbac.RoleBindings(ns).Get(ctx, ackOpsRBACName, metav1.GetOptions{})
+		if len(users) == 0 {
+			if !apierrors.IsNotFound(err) {
+				t.Fatalf("%s 不应存在 ACK 绑定: %v, %v", ns, binding, err)
+			}
+			return
+		}
+		wantRef := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: ackOpsRBACName}
+		wantSubjects := make([]rbacv1.Subject, 0, len(users))
+		for _, user := range users {
+			wantSubjects = append(wantSubjects, rbacv1.Subject{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: user})
+		}
+		if err != nil || binding.RoleRef != wantRef || !subjectsEqual(binding.Subjects, wantSubjects) {
+			t.Fatalf("%s 的 ACK 绑定不匹配: %v, %v", ns, binding, err)
+		}
+	}
+	wantBinding("shop", ops)
+	wantBinding("batch", ops)
+	wantBinding("logs")
+	wantBinding("ungranted")
+
+	const retained = "retained@example.com"
+	setGrant(retained, "shop", roleOps)
+	setGrant(ops, "shop", roleReadonly)
+	if err := repo.RemoveUserNamespace(ops, rec.Name, "batch"); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	wantBinding("shop", retained)
+	wantBinding("batch")
+	if err := cleanupGrantBindings(ctx, cs, rec.Name); err != nil {
+		t.Fatal(err)
+	}
+	wantBinding("shop")
+	if _, err := rbac.ClusterRoles().Get(ctx, ackOpsRBACName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("卸载后 ACK 角色未删除: %v", err)
+	}
+}
+
+func TestACKOpsRBACRejectsConflictingObjects(t *testing.T) {
+	for _, variant := range []string{"foreign-role", "changed-rules", "aggregation-rule", "aggregate-to-edit", "foreign-edit-binding", "foreign-ack-binding"} {
+		t.Run(variant, func(t *testing.T) {
+			ctx := context.Background()
+			repo := newMemRepo()
+			sup := newSupervisor(testConfig(t), repo)
+			cs := fakeKube(sup)
+			rec := ClusterRecord{Name: "alpha"}
+			if err := repo.AddCluster(rec); err != nil {
+				t.Fatal(err)
+			}
+			if err := repo.SetUserNamespace("ops@example.com", rec.Name, "shop", roleOps); err != nil {
+				t.Fatal(err)
+			}
+			roles := cs.RbacV1().ClusterRoles()
+			bindings := cs.RbacV1().RoleBindings("shop")
+			if variant == "foreign-edit-binding" || variant == "foreign-ack-binding" {
+				name, role := opsBindingName, "edit"
+				if variant == "foreign-ack-binding" {
+					name, role = ackOpsRBACName, ackOpsRBACName
+				}
+				foreign, err := bindings.Create(ctx, &rbacv1.RoleBinding{
+					ObjectMeta: metav1.ObjectMeta{Name: name},
+					RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: role},
+					Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, Name: "someone-else"}},
+				}, metav1.CreateOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := sup.syncGrantBindings(rec); err == nil {
+					t.Fatal("未报告 RoleBinding 冲突")
+				}
+				if variant == "foreign-edit-binding" {
+					if _, err := bindings.Get(ctx, ackOpsRBACName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+						t.Fatalf("正常 ops 绑定未落地时不应补权: %v", err)
+					}
+				}
+				if _, err := roles.Get(ctx, ackOpsRBACName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+					t.Fatalf("不应创建 ACK 角色以激活外部绑定: %v", err)
+				}
+				if err := cleanupGrantBindings(ctx, cs, rec.Name); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := bindings.Get(ctx, name, metav1.GetOptions{}); err != nil || !reflect.DeepEqual(got, foreign) {
+					t.Fatalf("同名外部绑定被修改或清理: %v, %v", got, err)
+				}
+				return
+			}
+
+			if err := sup.syncGrantBindings(rec); err != nil {
+				t.Fatal(err)
+			}
+			role, err := roles.Get(ctx, ackOpsRBACName, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch variant {
+			case "foreign-role":
+				delete(role.Labels, managedByLabel)
+			case "changed-rules":
+				role.Rules[0].Verbs = append(role.Rules[0].Verbs, "deletecollection")
+			case "aggregation-rule":
+				role.AggregationRule = &rbacv1.AggregationRule{}
+			case "aggregate-to-edit":
+				role.Labels["rbac.authorization.k8s.io/aggregate-to-edit"] = "true"
+			}
+			foreign, err := roles.Update(ctx, role, metav1.UpdateOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sup.syncGrantBindings(rec); err == nil {
+				t.Fatal("未报告 ClusterRole 冲突")
+			}
+			if _, err := bindings.Get(ctx, ackOpsRBACName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("不可信角色的存量 ACK 绑定未清理: %v", err)
+			}
+			if _, err := bindings.Get(ctx, opsBindingName, metav1.GetOptions{}); err != nil {
+				t.Fatalf("ACK 失败不应破坏正常 ops 绑定: %v", err)
+			}
+			if err := cleanupGrantBindings(ctx, cs, rec.Name); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := roles.Get(ctx, ackOpsRBACName, metav1.GetOptions{}); err != nil || !reflect.DeepEqual(got, foreign) {
+				t.Fatalf("同名外部角色被修改或清理: %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestACKOpsRBACDoesNotActivateDanglingClusterBinding(t *testing.T) {
+	ctx := context.Background()
+	repo := newMemRepo()
+	sup := newSupervisor(testConfig(t), repo)
+	cs := fakeKube(sup)
+	rec := ClusterRecord{Name: "alpha"}
+	if err := repo.AddCluster(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetUserNamespace("ops@example.com", rec.Name, "shop", roleOps); err != nil {
+		t.Fatal(err)
+	}
+	rbac := cs.RbacV1()
+	if _, err := rbac.ClusterRoleBindings().Create(ctx, &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "dangling-ack"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: ackOpsRBACName},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "someone-else"}},
+	}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.syncGrantBindings(rec); err == nil || !strings.Contains(err.Error(), "dangling-ack") {
+		t.Fatalf("应报告悬空集群绑定冲突: %v", err)
+	}
+	if _, err := rbac.ClusterRoles().Get(ctx, ackOpsRBACName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("不应创建 ACK 角色以激活集群级绑定: %v", err)
 	}
 }
 
@@ -615,7 +1233,9 @@ func TestGrantRBACForeignBindingUntouched(t *testing.T) {
 				t.Fatalf("foreign binding modified: %+v", b)
 			}
 			// Cleanup must not delete it either.
-			sup.cleanupGrantBindings(rec[0])
+			if err := cleanupGrantBindings(context.Background(), cs, rec[0].Name); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := cs.RbacV1().RoleBindings("shop").Get(context.Background(), readonlyBindingName, metav1.GetOptions{}); err != nil {
 				t.Fatalf("cleanup deleted foreign binding: %v", err)
 			}
@@ -684,7 +1304,9 @@ func TestSSOReconcile(t *testing.T) {
 
 	// ghost is not adopted: its group must be ignored, not auto-created.
 	user := &pkgauth.User{Username: "bob@example.com", Groups: []string{"radar:alpha:team-a", "radar:alpha:team-b:ops", "radar:ghost:team-x"}}
-	gw.syncSSOIdentity(user)
+	if err := gw.recordSSOLogin(user); err != nil {
+		t.Fatal(err)
+	}
 
 	members, _ := repo.ListProjectMembers("alpha", "team-a")
 	if len(members) != 1 || members[0].Role != roleOps || members[0].Source != sourceManual {
@@ -710,7 +1332,9 @@ func TestSSOReconcile(t *testing.T) {
 
 	// Groups change: team-b dropped, team-c added → sso rows follow.
 	user.Groups = []string{"radar:alpha:team-a", "radar:alpha:team-c"}
-	gw.syncSSOIdentity(user)
+	if err := gw.recordSSOLogin(user); err != nil {
+		t.Fatal(err)
+	}
 	if ms, _ := repo.ListProjectMembers("alpha", "team-b"); len(ms) != 0 {
 		t.Fatalf("dropped group survived: %+v", ms)
 	}
@@ -724,7 +1348,9 @@ func TestSSOReconcile(t *testing.T) {
 
 	// All groups gone → every sso row removed, manual untouched.
 	user.Groups = nil
-	gw.syncSSOIdentity(user)
+	if err := gw.recordSSOLogin(user); err != nil {
+		t.Fatal(err)
+	}
 	if ms, _ := repo.ListProjectMembers("alpha", "team-c"); len(ms) != 0 {
 		t.Fatalf("sso rows survived empty groups: %+v", ms)
 	}
@@ -733,33 +1359,144 @@ func TestSSOReconcile(t *testing.T) {
 	}
 }
 
-func TestSSOSyncCache(t *testing.T) {
+func TestSSORequestsDoNotRestoreRevokedMembership(t *testing.T) {
 	gw, sup, _ := testGateway(t)
 	repo := sup.repo.(*memRepo)
-	user := &pkgauth.User{Username: "bob@example.com", Groups: []string{"radar:alpha:team-a"}}
-	gw.syncSSOIdentity(user)
-	// Drain the change signal so the cached call below is checked in isolation.
-	select {
-	case <-sup.rbacReconcileReq:
-	default:
+	user := &pkgauth.User{Username: "bob@example.com", Groups: []string{"radar:alpha:team-a:ops"}}
+	if err := gw.recordSSOLogin(user); err != nil {
+		t.Fatal(err)
 	}
-	// Same groups within the TTL: the cache must skip the store entirely.
-	_ = repo.DeleteProject("alpha", "team-a")
-	gw.syncSSOIdentity(user)
-	if ms, _ := repo.ListProjectMembers("alpha", "team-a"); len(ms) != 0 {
-		t.Fatal("cached identity re-hit the store")
+	if err := repo.SetProjectNamespace("alpha", "team-a", "shop"); err != nil {
+		t.Fatal(err)
 	}
-	select {
-	case <-sup.rbacReconcileReq:
-		t.Fatal("cached identity signaled a background reconcile")
-	default:
+	_, token, err := repo.CreateToken(user.Username, "mcp", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
 	}
-	// A groups change bypasses the TTL.
-	user.Groups = []string{"radar:alpha:team-a:ops"}
-	gw.syncSSOIdentity(user)
-	ms, _ := repo.ListProjectMembers("alpha", "team-a")
-	if len(ms) != 1 || ms[0].Role != roleOps {
-		t.Fatalf("groups change not reconciled immediately: %+v", ms)
+	old := httptest.NewRequest("GET", "/c/alpha/api/pods", nil)
+	for _, c := range pkgauth.CreateSessionCookie(user, newGatewaySessionID(time.Now()), "", gw.secret, time.Hour, false) {
+		old.AddCookie(c)
+	}
+	call := func(req *http.Request, code int) {
+		t.Helper()
+		if got := doJSON(gw, req.Clone(req.Context())); got.Code != code {
+			t.Fatalf("%s returned %d, want %d: %s", req.URL, got.Code, code, got.Body)
+		}
+	}
+	pat := patRequest("GET", "/c/alpha/api/pods", token)
+	call(old, 200)
+	call(pat, 200)
+	if err := repo.RemoveProjectMember("alpha", "team-a", user.Username); err != nil {
+		t.Fatal(err)
+	}
+	call(sessionRequestAs("GET", "/api/admins/me", user.Username, ""), 200)
+	call(old, 403)
+	call(pat, 403)
+	if members, _ := repo.ListProjectMembers("alpha", "team-a"); len(members) != 0 {
+		t.Fatalf("old credentials restored membership: %+v", members)
+	}
+	if err := gw.recordSSOLogin(user); err != nil {
+		t.Fatal(err)
+	}
+	call(old, 200)
+	call(pat, 200)
+	if err := gw.recordSSOLogin(&pkgauth.User{Username: user.Username}); err != nil {
+		t.Fatal(err)
+	}
+	call(old, 403)
+	call(pat, 403)
+	if err := adminsCommand(repo, []string{"disable", user.Username}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	call(old, 401)
+	call(pat, 401)
+	if err := gw.recordSSOLogin(user); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("disabled account login returned %v", err)
+	}
+	if err := adminsCommand(repo, []string{"enable", user.Username}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	call(old, 403)
+	call(pat, 403)
+}
+
+// TestSSOIdentityPostgres 仅在显式提供空的、可丢弃的数据库时运行。
+func TestSSOIdentityPostgres(t *testing.T) {
+	dsn := os.Getenv("RADAR_EMPTY_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("requires RADAR_EMPTY_TEST_POSTGRES_DSN pointing to a disposable empty database")
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var count int
+	if err := db.QueryRow(`SELECT count(*) FROM pg_catalog.pg_tables
+		WHERE schemaname NOT IN ('pg_catalog', 'information_schema')`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("expected a fresh disposable database, found %d tables (err=%v)", count, err)
+	}
+	repo, err := openClusterStore(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	id, err := newTimelineID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const user = "sso@example.com"
+	for _, err := range []error{
+		repo.AddCluster(ClusterRecord{Name: "alpha", TimelineID: id, Kubeconfig: minimalKubeconfig}),
+		repo.CreateProject("alpha", "manual", ""),
+		repo.SetProjectMember("alpha", "manual", user, roleOps, sourceManual),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	logIn := func(groups []string, sync bool, wantChanged bool) {
+		t.Helper()
+		var desired map[[2]string]string
+		if sync {
+			desired = parseSSOGroups(groups, "radar:")
+		}
+		if changed, err := repo.RecordLogin(user, groups, desired); err != nil || changed != wantChanged {
+			t.Fatalf("RecordLogin changed=%v err=%v, want changed=%v", changed, err, wantChanged)
+		}
+		got, err := repo.IdentityGroups(user)
+		if err != nil || strings.Join(got, ",") != strings.Join(groups, ",") {
+			t.Fatalf("IdentityGroups = %v, %v, want %v", got, err, groups)
+		}
+	}
+	logIn([]string{"radar:alpha:manual", "radar:alpha:sso:ops", "radar:ghost:ignored"}, true, true)
+	logIn(nil, false, false)
+	if members, err := repo.ListProjectMembers("alpha", "sso"); err != nil || len(members) != 1 || members[0].Role != roleOps {
+		t.Fatalf("frozen membership = %v, %v", members, err)
+	}
+	_, token, err := repo.CreateToken(user, "integration", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw, err := newGateway(newSupervisor(testConfig(t), repo), "test-secret", 4*time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logIn([]string{"current"}, true, true)
+	if u, _ := gw.authenticate(patRequest("GET", "/c/alpha/mcp", token), true); u == nil || len(u.Groups) != 1 || u.Groups[0] != "current" {
+		t.Fatalf("PAT did not resolve to current identity: %+v", u)
+	}
+	if members, err := repo.ListProjectMembers("alpha", "manual"); err != nil || len(members) != 1 || members[0].Role != roleOps {
+		t.Fatalf("manual grant = %v, %v", members, err)
+	}
+	if err := repo.SetUserDisabled(user, true); err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := gw.authenticate(patRequest("GET", "/c/alpha/mcp", token), true); u != nil {
+		t.Fatal("disabled PAT authenticated")
+	}
+	if _, err := repo.RecordLogin(user, nil, nil); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("disabled login = %v", err)
 	}
 }
 
@@ -771,7 +1508,9 @@ func TestSSOSyncDisabled(t *testing.T) {
 	_ = repo.CreateProject("alpha", "team-a", "")
 	// Seed an sso membership while the sync is still on.
 	user := &pkgauth.User{Username: "bob@example.com", Groups: []string{"radar:alpha:team-a:ops"}}
-	gw.syncSSOIdentity(user)
+	if err := gw.recordSSOLogin(user); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-sup.rbacReconcileReq:
 	default:
@@ -780,7 +1519,9 @@ func TestSSOSyncDisabled(t *testing.T) {
 	sup.cfg.NoSSOSync = true
 	// Groups change: the frozen sso row survives, nothing is auto-created.
 	user.Groups = []string{"radar:alpha:team-b"}
-	gw.syncSSOIdentity(user)
+	if err := gw.recordSSOLogin(user); err != nil {
+		t.Fatal(err)
+	}
 	if ms, _ := repo.ListProjectMembers("alpha", "team-a"); len(ms) != 1 || ms[0].Role != roleOps || ms[0].Source != sourceSSO {
 		t.Fatalf("frozen sso row changed: %+v", ms)
 	}
@@ -789,13 +1530,17 @@ func TestSSOSyncDisabled(t *testing.T) {
 	}
 	// All groups gone: still frozen (no reconcile-to-empty).
 	user.Groups = nil
-	gw.syncSSOIdentity(user)
+	if err := gw.recordSSOLogin(user); err != nil {
+		t.Fatal(err)
+	}
 	if ms, _ := repo.ListProjectMembers("alpha", "team-a"); len(ms) != 1 {
 		t.Fatalf("frozen sso row removed: %+v", ms)
 	}
 	// A newcomer registers into the roster but receives no membership.
 	newcomer := &pkgauth.User{Username: "carol@example.com", Groups: []string{"radar:alpha:team-a"}}
-	gw.syncSSOIdentity(newcomer)
+	if err := gw.recordSSOLogin(newcomer); err != nil {
+		t.Fatal(err)
+	}
 	if !repo.users["carol@example.com"] {
 		t.Fatal("new user not registered while sync disabled")
 	}

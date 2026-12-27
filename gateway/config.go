@@ -110,6 +110,8 @@ type FeishuConfig struct {
 // scheme-specific value (e.g. Aliyun AK/SK → Basic base64) before sending,
 // the API never echoes it back, and it can only be overwritten or cleared.
 type ClusterRecord struct {
+	TimelineID       string `json:"-"`
+	Removing         bool   `json:"-"`
 	Name             string `json:"name"`
 	Kubeconfig       string `json:"kubeconfig,omitempty"`
 	Context          string `json:"context,omitempty"`
@@ -134,6 +136,15 @@ type ClusterRecord struct {
 	// launch configuration.
 	Production    bool   `json:"production,omitempty"`
 	ConfirmPolicy string `json:"confirmPolicy,omitempty"`
+	// OpsPSAExempt relaxes the ops grant gate for this cluster: when true,
+	// ops RoleBindings land in any namespace regardless of its PodSecurity
+	// enforce label. The zero value (false) keeps the gate enforced — ops
+	// only lands in baseline/restricted namespaces, with a read-only
+	// fallback elsewhere (grants_rbac.go). Fail-closed by design: a record
+	// constructed without this field keeps the protection on. Gateway-side
+	// state like Production; it never reaches the child's launch config and
+	// changes apply live without a restart.
+	OpsPSAExempt bool `json:"opsPsaExempt,omitempty"`
 }
 
 var clusterNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -188,7 +199,7 @@ func (c *Config) applyDefaults() error {
 			return fmt.Errorf("--auth-feishu-client-id and --auth-feishu-client-secret must be set together")
 		}
 	case !oidcSet:
-		return fmt.Errorf("--auth-oidc-issuer, --auth-oidc-client-id and --auth-oidc-client-secret are required (or --auth-dingtalk-client-id/-secret for DingTalk login, --auth-feishu-client-id/-secret for Feishu login; local dev: run-gateway.sh fills the Dex test defaults)")
+		return fmt.Errorf("--auth-oidc-issuer, --auth-oidc-client-id and --auth-oidc-client-secret are required (or --auth-dingtalk-client-id/-secret for DingTalk login, --auth-feishu-client-id/-secret for Feishu login; local dev: run.sh fills the Dex test defaults)")
 	case c.OIDC.Issuer == "" || c.OIDC.ClientID == "" || c.OIDC.ClientSecret == "":
 		return fmt.Errorf("--auth-oidc-issuer, --auth-oidc-client-id and --auth-oidc-client-secret must be set together")
 	}

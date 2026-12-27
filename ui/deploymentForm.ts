@@ -897,10 +897,12 @@ function mergeContainer(orig: any, container: ContainerForm, kept: DeploymentKep
   out.image = container.image.trim()
   out.imagePullPolicy = container.pullPolicy
   if (!containerKept?.resources) {
-    const limits: Record<string, string> = { ...out.resources?.limits }
-    const requests: Record<string, string> = { ...out.resources?.requests }
-    const put = (map: Record<string, string>, key: string, raw: string, unit: 'cores' | 'Mi' | 'Gi') => {
+    const limits: Record<string, string | number> = { ...out.resources?.limits }
+    const requests: Record<string, string | number> = { ...out.resources?.requests }
+    const put = (map: Record<string, string | number>, key: string, raw: string, unit: 'cores' | 'Mi' | 'Gi') => {
       const value = raw.trim()
+      // 没有改动表单预填值时，保留原始数量和单位，避免只因换算而修改 Pod 模板。
+      if (value === quantityToForm(map[key], unit)) return
       if (!value) delete map[key]
       else map[key] = unit === 'cores' ? cpuQuantity(value) : `${value}${unit}`
     }
@@ -983,7 +985,7 @@ function mergeContainer(orig: any, container: ContainerForm, kept: DeploymentKep
  * tolerations, STS updateStrategy/serviceName/volumeClaimTemplates, Rollout
  * canary strategy, …) survives from the live object. The selector is never touched.
  */
-export function mergeDeployment(data: any, form: DeploymentForm): Record<string, unknown> {
+export function mergeDeployment(data: any, form: DeploymentForm, { omitReplicas = false } = {}): Record<string, unknown> {
   const kept = deploymentKept(data)
   const out: any = clone(data ?? {})
   delete out.status
@@ -996,7 +998,8 @@ export function mergeDeployment(data: any, form: DeploymentForm): Record<string,
   if (Object.keys(annotations).length) meta.annotations = annotations; else delete meta.annotations
   out.metadata = meta
   const spec = out.spec ?? {}
-  spec.replicas = num(form.replicas, spec.replicas ?? 1)
+  if (omitReplicas) delete spec.replicas
+  else spec.replicas = num(form.replicas, spec.replicas ?? 1)
   if (form.strategy) {
     spec.strategy = form.strategyType === 'Recreate'
       ? { type: 'Recreate' }

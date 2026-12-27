@@ -4,7 +4,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httputil"
 	"net/url"
 	"strconv"
 	"testing"
@@ -133,7 +132,7 @@ func TestAppsShapeProxyChain(t *testing.T) {
 	u, _ := url.Parse(childSrv.URL)
 	port, _ := strconv.Atoi(u.Port())
 
-	g := &gateway{proxies: map[string]*httputil.ReverseProxy{}}
+	g := &gateway{proxies: map[string]childProxy{}}
 	proxy := g.proxyFor(&child{name: "alpha", port: port})
 
 	req := httptest.NewRequest("GET", "/c/alpha/api/applications?namespaces=shop", nil)

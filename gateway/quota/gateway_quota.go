@@ -72,12 +72,7 @@ func (g *gateway) serveQuotaAPI(w http.ResponseWriter, r *http.Request) {
 // shape). Every quota route requires a login; management routes additionally
 // go through authorizedWrite.
 func (g *gateway) quotaSession(w http.ResponseWriter, r *http.Request) *pkgauth.User {
-	session := pkgauth.ParseSessionCookie(r, g.secret)
-	if session == nil || session.User == nil {
-		g.unauthenticated(w, r)
-		return nil
-	}
-	return session.User
+	return g.tokenSession(w, r)
 }
 
 // handleListQuotaRequests reports the caller's own requests; super admins get

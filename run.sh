@@ -3,13 +3,13 @@
 # 所有默认值均可用同名环境变量覆盖，额外参数原样透传给网关（显式 flag 优先）。
 #
 # 前置：PG 与 Dex 容器已启动、./build.sh 已产出二进制（见 docs/multicluster.md）。
-# 用法: ./run-gateway.sh [--listen-address 0.0.0.0 ...]
-#   PORT=9291 OIDC_ISSUER=https://idp.example.com ./run-gateway.sh
-#   PUBLIC_URL=http://localhost:9273 ./run-gateway.sh   # 前端热更新开发
-#   DINGTALK_CLIENT_ID=<AppKey> DINGTALK_CLIENT_SECRET=<AppSecret> ./run-gateway.sh
+# 用法: ./run.sh [--listen-address 0.0.0.0 ...]
+#   PORT=9291 OIDC_ISSUER=https://idp.example.com ./run.sh
+#   PUBLIC_URL=http://localhost:9273 ./run.sh   # 前端热更新开发
+#   DINGTALK_CLIENT_ID=<AppKey> DINGTALK_CLIENT_SECRET=<AppSecret> ./run.sh
 #     ↑ 钉钉扫码登录（无需 Dex/OIDC；回调 <PUBLIC_URL>/auth/callback 需登记在钉钉应用）
 #     可选 DINGTALK_CORP_ID=<组织corpId>：仅本组织成员可登录
-#   FEISHU_CLIENT_ID=<AppID> FEISHU_CLIENT_SECRET=<AppSecret> ./run-gateway.sh
+#   FEISHU_CLIENT_ID=<AppID> FEISHU_CLIENT_SECRET=<AppSecret> ./run.sh
 #     ↑ 飞书授权登录（无需 Dex/OIDC；回调 <PUBLIC_URL>/auth/callback 需登记在飞书应用重定向 URL）
 #     可选 FEISHU_TENANT_KEY=<租户tenant_key>：仅本组织成员可登录
 set -euo pipefail

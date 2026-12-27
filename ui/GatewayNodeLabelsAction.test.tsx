@@ -11,12 +11,12 @@ vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
 let gatewayCapable = true
 let adminFlag = true
 let basename = '/c/alpha'
-vi.mock('@radar-web/contexts/CapabilitiesContext', () => ({
-  useCapabilitiesContext: () => ({ multiClusterGateway: gatewayCapable }),
+vi.mock('@radar-web/api/client', () => ({
+  useCapabilities: () => ({ data: { multiClusterGateway: gatewayCapable }, isError: false }),
 }))
-vi.mock('@radar-web/api/config', () => ({ getBasename: () => basename }))
+vi.mock('@radar-web/api/config', () => ({ getBasename: () => basename, getApiBase: () => `${basename}/api` }))
 vi.mock('./GatewayClustersSettings', () => ({
-  useGatewayAdminMe: (enabled: boolean) => (enabled && adminFlag ? { username: 'alice@example.com', admin: true } : undefined),
+  useGatewayAdminMeQuery: (enabled: boolean) => ({ data: enabled ? { username: 'alice@example.com', admin: adminFlag } : undefined }),
 }))
 
 let container: HTMLDivElement

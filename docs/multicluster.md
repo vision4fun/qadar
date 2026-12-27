@@ -35,7 +35,7 @@ build.sh          ← 一键构建：前端补丁构建 → embed → 纯净 rad
 - **没有配置文件**：启动选项全部是命令行参数，与 Radar 同概念的参数同名
   （`--port`、`--listen-address`、`--auth-oidc-*`、`--auth-secret`）。
 - **集群配置存 PostgreSQL**：纳管/删除在运行时通过前端设置页完成，重启自动恢复。
-- **同一个数据库**也存所有子进程的 Timeline（网关把 DSN 透传给子进程）。
+- **同一个数据库**存储控制面和 Timeline。每条纳管记录有独立且不可变的内部 ID；网关为它创建专属 schema，并给子进程配置仅指向该 schema 的 `search_path`。网关 PostgreSQL 账号须有创建并删除专属 schema 的权限。子进程重启或更换集群凭据不改变内部 ID、schema 或原始 kubeconfig context。
 
 ## 参数一览
 
@@ -63,7 +63,7 @@ build.sh          ← 一键构建：前端补丁构建 → embed → 纯净 rad
 | `--no-sso-sync` | 否 | 关闭（即默认自动同步） | 停用登录期 SSO 自动同步：不再自动建项目、不再增删改 sso 来源成员关系；存量授权冻结不变，新用户仅注册进用户列表，等待管理员手动分配 |
 | `--dex-config <path>` | 否 | 无 | 生成注册了网关回调的 Dex 配置后退出（需同时传 OIDC 三件套；本地开发用） |
 
-> 本地开发的默认值不再硬编码在 Go 里：根目录 `run-gateway.sh` 负责填本地 Dex
+> 本地开发的默认值不再硬编码在 Go 里：根目录 `run.sh` 负责填本地 Dex
 > 测试客户端与 PG DSN，改默认值编辑脚本或用同名环境变量覆盖即可。
 
 ## 本地开发
@@ -97,7 +97,7 @@ postgres://radar:radar@127.0.0.1:55432/radar?sslmode=disable
   --auth-oidc-client-id radar --auth-oidc-client-secret radar-secret
 ```
 
-> `run-gateway.sh` 在 `dev/dex.yaml` 缺失时会自动执行这一步。
+> `run.sh` 在 `dev/dex.yaml` 缺失时会自动执行这一步。
 > 仓库自带的 `dev/dex.yaml` 还注册了单机 Radar（9280）与前端热更新（9273）
 > 的回调，一个 Dex 容器可共用；重新生成会退回只含网关回调的版本。
 
@@ -115,7 +115,7 @@ docker run -d --name radar-dev-dex \
 ### 3. 启动网关
 
 ```bash
-./run-gateway.sh
+./run.sh
 ```
 
 脚本默认填本地 Dex 三件套、PG DSN 与 `radar/radar` 路径，均可用环境变量覆盖
@@ -139,7 +139,7 @@ docker run -d --name radar-dev-dex \
 
 ```bash
 # 终端 1：网关公开入口指向 vite（OIDC 回调才会落回 9273）
-PUBLIC_URL=http://localhost:9273 ./run-gateway.sh
+PUBLIC_URL=http://localhost:9273 ./run.sh
 
 # 终端 2：vite dev server（网关补丁 + 汉化照常注入）
 cd radar/web && npx vite --config ../../ui/vite.config.gateway.ts
@@ -204,10 +204,10 @@ cd radar/web && npx vite --config ../../ui/vite.config.gateway.ts
 ### 2. 启动
 
 ```bash
-DINGTALK_CLIENT_ID=<AppKey> DINGTALK_CLIENT_SECRET=<AppSecret> ./run-gateway.sh
+DINGTALK_CLIENT_ID=<AppKey> DINGTALK_CLIENT_SECRET=<AppSecret> ./run.sh
 # 推荐：限定仅本组织成员可登录（corpId 即开发者后台 URL 里的 dingxxx）
 DINGTALK_CLIENT_ID=<AppKey> DINGTALK_CLIENT_SECRET=<AppSecret> \
-  DINGTALK_CORP_ID=<组织corpId> ./run-gateway.sh
+  DINGTALK_CORP_ID=<组织corpId> ./run.sh
 # 等价手工写法：
 ./bin/radar-multicluster --postgres-dsn '...' --radar-bin ./radar/radar \
   --auth-dingtalk-client-id <AppKey> --auth-dingtalk-client-secret <AppSecret> \
@@ -226,12 +226,10 @@ DINGTALK_CLIENT_ID=<AppKey> DINGTALK_CLIENT_SECRET=<AppSecret> \
   （组织外人员也可以）；配置后授权请求带 `scope=openid corpid` + `corpId`
   限定组织选择，回调再校验钉钉返回的 corpId 与配置一致，非本组织成员 403。
   数据面权限无论哪种都仍由 Grants/RBAC 控制，无授权者登录后只见无权限页。
-- **首登自举**：`radar_mc_admins` 为空时第一个登录者成为超管。上线前先
-  `admins add <你的邮箱> --postgres-dsn ...` 预置，再对外暴露入口。
+- **首装预置超管**：先用离线 `admins add <你的邮箱> --postgres-dsn ...` 预置管理员。即使名单为空，登录也不会授予超管权限。
 - 身份来自服务端 TLS 直连钉钉 userinfo API（无 id_token 可验签），信任模型
   与 Dex 的 OAuth connector 相同；生产必须 HTTPS（`--public-url https://...`）。
-- 会话仍是自包含 cookie（4h 滑动 TTL），钉钉侧禁用账号不会即时踢人，
-  应急止血手段见超级管理员章节。
+- Cookie 保留 4 小时滑动续期，自成功认证起最长 12 小时。钉钉变更由下一次成功认证同步；如需立即阻断新请求，可在网关停用账号。
 
 ### 4. 部门 → 项目自动授权（同名约定，零管理面）
 
@@ -245,8 +243,7 @@ DINGTALK_CLIENT_ID=<AppKey> DINGTALK_CLIENT_SECRET=<AppSecret> \
   编码也须是合法 slug 才会命中）。含子部门：映射父部门即覆盖其全部子部门成员。
 - **只匹配已存在的项目**：超管照常建项目、挂 namespace；不会按部门自动
   刷出空项目。ops 角色不由部门产生，仍由超管手工授予。
-- **登录时快照**：调岗/离职/新建项目/改部门编码都需**重新登录**才生效；
-  活跃会话滑动续期期间权限不变。
+- **登录时快照**：钉钉部门信息在下一次成功认证时同步；网关撤权或停用会立即影响新请求，不必等 Cookie 过期。
 - **DB 写入即登录**：成员行写库同步完成，登录请求就此结束；集群 RBAC
   由后台 watch 循环异步对账（集群不可达不阻塞登录），用户切换进入某
   集群时再对该集群做一次定向一致性对账（后台执行、30 秒缓存，
@@ -303,10 +300,10 @@ OIDC 模式完全一致，下游零改动。与 OIDC、钉钉模式三选一。
 ### 2. 启动
 
 ```bash
-FEISHU_CLIENT_ID=<AppID> FEISHU_CLIENT_SECRET=<AppSecret> ./run-gateway.sh
+FEISHU_CLIENT_ID=<AppID> FEISHU_CLIENT_SECRET=<AppSecret> ./run.sh
 # 推荐：限定仅本组织成员可登录（tenant_key 可在管理后台或 API 查得）
 FEISHU_CLIENT_ID=<AppID> FEISHU_CLIENT_SECRET=<AppSecret> \
-  FEISHU_TENANT_KEY=<租户tenant_key> ./run-gateway.sh
+  FEISHU_TENANT_KEY=<租户tenant_key> ./run.sh
 # 等价手工写法：
 ./bin/radar-multicluster --postgres-dsn '...' --radar-bin ./radar/radar \
   --auth-feishu-client-id <AppID> --auth-feishu-client-secret <AppSecret> \
@@ -325,12 +322,10 @@ FEISHU_CLIENT_ID=<AppID> FEISHU_CLIENT_SECRET=<AppSecret> \
   （组织外人员也可以）；配置后回调校验 user_info 返回的 `tenant_key` 与配置
   一致，非本租户成员 403。数据面权限无论哪种都仍由 Grants/RBAC 控制，
   无授权者登录后只见无权限页。
-- **首登自举**：`radar_mc_admins` 为空时第一个登录者成为超管。上线前先
-  `admins add <你的邮箱> --postgres-dsn ...` 预置，再对外暴露入口。
+- **首装预置超管**：先用离线 `admins add <你的邮箱> --postgres-dsn ...` 预置管理员。即使名单为空，登录也不会授予超管权限。
 - 身份来自服务端 TLS 直连飞书 user_info API（无 id_token 可验签），信任模型
   与钉钉模式相同；生产必须 HTTPS（`--public-url https://...`）。
-- 会话仍是自包含 cookie（4h 滑动 TTL），飞书侧禁用账号不会即时踢人，
-  应急止血手段见超级管理员章节。
+- Cookie 保留 4 小时滑动续期，自成功认证起最长 12 小时。飞书变更由下一次成功认证同步；如需立即阻断新请求，可在网关停用账号。
 
 ### 4. 部门 → 项目自动授权（同名约定，零管理面）
 
@@ -379,9 +374,10 @@ curl -s -X PATCH "https://open.feishu.cn/open-apis/contact/v3/departments/<od-xx
 - **纳管**：填集群名（小写字母/数字/连字符，成为 `/c/<name>/` 路径）+ 粘贴
   kubeconfig + 可选 context（默认 current-context）。提交后配置写入 PG
   （`radar_mc_clusters` 表）并立即拉起子进程。
-- **删除**：两步确认后销毁子进程、删除 PG 中的集群记录、清理该 context 的
-  Timeline 事件（`radar_timeline_events`）与状态目录，并删除该集群内的
-  超管 RBAC 绑定（best-effort）。
+- **删除**：两步确认后先停止子进程，再在同一 PostgreSQL 事务中删目标专属
+  Timeline schema 与集群记录，不按 context 清历史。失败时保留记录，管理员可重试；
+  卸载中不供用户进入，重新纳管同名集群使用新 schema。卸载还会清理目标状态目录，
+  并尽力清理网关拥有的 RBAC 绑定。
 - 网关重启时从 PG 恢复全部集群，无需任何手工操作，并对账超管 RBAC。
 
 ### 落地与跳转规则
@@ -418,9 +414,7 @@ DELETE /api/admins/<username>   # → 200 / 400 最后一名 / 404 不存在 / 4
 超管名单存在网关 PG 的 `radar_mc_admins` 表（username 主键），**无需任何
 启动参数**：
 
-- **首登自举**：表为空时，第一个带有效会话的请求（浏览集群或提交纳管）
-  将其用户原子注册为超管（`INSERT … WHERE NOT EXISTS` + advisory lock，
-  并发安全）；之后的登录用户不会自动加入。
+- **首次安装**：用离线 `admins add <username>` 预置超管；空表也不会首登自举。
 - **设置页维护**：Settings → Access → Users 用户列表内直接管理超管：
   每行可「设为管理员 / 撤销管理员」（撤销需二次确认），也可按 OIDC
   username（通常是邮箱）预先添加从未登录过的用户。**最后一名超管不可
@@ -476,10 +470,7 @@ DELETE /api/admins/<username>   # → 200 / 400 最后一名 / 404 不存在 / 4
 
 ### 管理员失联恢复（break-glass）
 
-唯一超管无法登录（IdP 账号被删、username 变更等）时，首登自举不会
-再触发（表非空）、最后一名又禁删，Web 界面内没有出口。此时用**离线
-`admins` 子命令**直接维护名单，只需数据库连接（不需要 OIDC、不需要
-启动网关）：
+唯一超管无法登录（IdP 账号被删、username 变更等）时，用**离线 `admins` 子命令**维护名单，只需数据库连接，不需要 OIDC 或运行中的网关。`admins disable <username>` 和 `admins enable <username>` 停用或恢复账号；停用后 Cookie/PAT 的新请求被拒，已建立的长连接不强制断开。
 
 ```bash
 # 查看当前名单
@@ -502,9 +493,7 @@ DELETE /api/admins/<username>   # → 200 / 400 最后一名 / 404 不存在 / 4
   `radar-multicluster-admins` 绑定，**无需重启**；网关未运行时下次
   启动对账。
 - 语义与 HTTP API 一致：重复添加报错、最后一名禁删、未知用户报错。
-- 等价的手工做法是直接改库：`UPDATE radar_mc_admins SET username =
-  'new-admin@example.com';`，运行中的网关同样会自动对账。清空整表
-  则会让下一个登录者重新自举（有竞态窗口，不推荐）。
+- 空管理员表不允许首登自举。请使用离线 `admins add` 显式预置可登录的超管，不要通过清空管理员表来恢复访问。
 
 ## 授权体系：User–Project–Namespace
 
@@ -549,8 +538,7 @@ subjects 为该命名空间对应档位的用户全集（ops 用户不进 readon
 重试；watch 循环同时检测全部授权表的指纹变化，CLI/直接改库的带外变更
 半分钟内收敛，无需重启。删除集群时级联清理其项目、授权行与 owned 绑定。
 命名空间的存在性也是期望态的一部分：创建绑定前若目标 namespace 不存在
-则自动创建（手工关联不存在的 ns 也能收敛，不会死重试）；已收敛的
-同步保持只读。
+则使用与项目、配额入口相同的逻辑创建，启用 Pod Security `baseline` 并保留更严格的 `restricted`。对不合规的业务命名空间，新增 `ops` 降级并入只读（view）绑定而非归零（升级永不缩权），被拒用户以「Ops pending」徽标提示待生效；集群也可经 `opsPsaExempt` 开关整体放宽门控（见下文 PodSecurity 章节）。
 
 ### SSO 同步（OIDC groups）
 
@@ -564,13 +552,11 @@ subjects 为该命名空间对应档位的用户全集（ops 用户不进 readon
 - 登录即自动注册用户；项目不存在且集群已纳管时自动创建。集群名与
   项目名均须符合集群名正则（小写字母/数字/连字符）；未纳管集群的组
   直接忽略（不会隐式纳管集群）。
-- 每次会话校验时按 groups 对账 `source='sso'` 的成员行（增/改/删），
-  进程内按用户缓存 groups 指纹 + 60 秒 TTL，避免每请求打库。
+- 只有经验证的新 OIDC、钉钉或飞书登录回调能更新服务端身份快照和 `source='sso'` 成员关系。Cookie/PAT 的新请求查询服务端当前身份、授权和停用状态，不回写成员关系或逐请求调用 IdP；存储异常时拒绝授权。
 - **手工授予（manual）永远优先**：SSO 对账不触碰 manual 行；同一用户
   同时有 manual 与 sso 来源时以 manual 为准。
 - 项目与命名空间的关联由管理员维护（IdP 不知道集群拓扑）。
-- IdP 侧删组/删人：成员关系随该用户下次会话校验对账清空；已签发
-  cookie 的时效边界沿用现状。
+- IdP 侧组变更在下一次成功认证时同步；如果 IdP 仍授予该组，重新认证可以恢复 SSO 来源权限。撤销网关集群权限无需登出即可阻止新集群请求，完全阻断则停用账号。
 - `--no-sso-sync` 可整体停用上述自动同步（对 OIDC/钉钉/飞书登录一律
   生效）：groups 不再自动创建项目、也不再对账 sso 成员行——**存量授权
   （含既有 sso 行）冻结不变**；登录仍会注册用户（用户列表可见），新用户
@@ -672,29 +658,13 @@ DSN='postgres://radar:radar@127.0.0.1:55432/radar?sslmode=disable'
 
 ## 节点可见性（namespace label 门控）
 
-Node 是集群级资源，namespace 授权（view/edit）天然不含 nodes 读取。网关用
-**真实 Node label + 反代过滤**把节点按 namespace 划给租户：
+Node 是集群级资源，namespace 授权（view/edit）不含 nodes 读取。网关不向普通用户授予集群级 Node 或 Node 指标权限；租户走专用只读视图，超管继续使用原生页面。
 
 - **Label 键**：`namespace`（裸键，无前缀），值为单个 namespace 名，打在真实
   Node 对象上（kubectl/YAML 可见，随集群持久）。label 是唯一事实源，网关
   不建表镜像。硬切换：旧键 `radar.qadar.io/namespace` 不再识别，只带旧标
   的节点对租户不可见（fail-closed），超管重新打标即可。
-- **可见性规则**（仅作用于网关数据面 `/c/<name>/...`）：
-  - 超管：全量可见，不做任何过滤。
-  - 非超管：节点可见 ⇔ 节点带该 label 且 label 值 ∈ 用户在该集群的生效
-    授权 namespace 集合。未打 label 的节点对非超管不可见。
-  - fail-closed：身份缺失、授权查询失败、节点缓存刷新失败时，非超管一律
-    不可见任何节点。
-- **RBAC 前提**：为所有有授权的非超管用户同步一个集群级 nodes 只读绑定，
-  子进程的能力探测/SAR 才会放行 Nodes 页面，网关再过滤到“自己的节点”：
-  - ClusterRole `radar-multicluster-node-reader`：core `nodes`
-    get/list/watch + `metrics.k8s.io` `nodes` get/list。
-  - ClusterRoleBinding `radar-multicluster-node-readers`：subjects 为生效
-    授权中去重的全部非超管用户名。
-  - 两者均带 `app.kubernetes.io/managed-by=radar-multicluster` label，随
-    grant watch 循环对账；同名外来对象绝不改删；集群移除时一并清理。
-    写操作（cordon/drain/label）无需网关处理——node-reader 只读，子进程
-    impersonate SAR 自然拒绝。
+- **租户 API**：`GET /c/<name>/api/gateway/nodes` 通过网关认证与集群权限检查后，实时查询该用户的授权和 Kubernetes Node 标签。标签 `namespace` 必须精确匹配已授权的 namespace；无匹配返回空列表，授权或节点读取失败返回错误，不用旧数据兜底。响应不缓存，只包含节点名、归属 namespace、就绪和可调度状态，不开放详情、YAML、编辑或主机指标。
 - **打 label 入口**（均仅超管可见，普通用户与独立 Radar 零变化）：
   - 单节点：Node 详情页动作条 Cordon 旁的 **Labels** 按钮，弹窗编辑该节点
     的全部标签（增/改/删行）；namespace 归属只是其中一个 label，弹窗内
@@ -708,22 +678,13 @@ Node 是集群级资源，namespace 授权（view/edit）天然不含 nodes 读�
   PUT `{node, labels}` merge patch：字符串设置、null 删除；归属 label 的值
   额外做 DNS-1123 校验）。写成功后网关立即失效该集群节点缓存
   （缓存 TTL 30 秒），下一次读取即按新归属判定。
-- **过滤面**：节点列表（含 table cells）、详情/cascade-preview/审计/策略
-  详情（不可见 → 404）、拓扑（剥节点与关联边）、SSE 事件流（逐帧过滤）、
-  vitals/dashboard/resource-counts（按可见子集重算节点计数、过滤节点池
-  成员）、按名字的节点端点（allocated/drain-plan/节点指标，不可见 →
-  403）、top/search/events/changes/timeline/issues 的 Node 行。
+- **原生入口**：REST、AI、MCP 等继续使用 Kubernetes RBAC，不接入租户专用视图。网关在拓扑、事件流和聚合等既有路径保留防御性过滤，不把它当作授权边界。
 - **v1 限制**：
   - `/api/capacity*` 与 `/api/gpus/*` 是集群级节点聚合视图，对非超管直接
     403（首页 capacity 卡片呈刷新失败态，属预期）。
   - 一个节点只归属一个 namespace（label 单值）；多 namespace 共享节点
     不在本期范围。
-  - 所有有授权的用户都会拿到 nodes 只读绑定（即使其 namespace 未标记
-    任何节点，看到的是空列表）。
-  - Pod 列表中的 `nodeName` 字段仍会泄露节点名（上游行为，不在本期处理）。
-- **信任边界**：node-reader 是真实的集群级绑定——绕过网关、持本人 kubeconfig
-  直连集群 API 的用户可以 list 全部节点。这与现有 namespace 授权是同一
-  信任模型：网关过滤只约束经网关的访问，不构成对集群直连的隔离。
+  - 用户仍能按自己的 Pod 权限看到 Pod 的 `nodeName`，这不构成读取 Node 对象的授权。网关不改外部 Kubernetes RBAC。
 
 ## 命名空间管理与 PodSecurity baseline
 
@@ -749,6 +710,17 @@ Node 是集群级资源，namespace 授权（view/edit）天然不含 nodes 读�
   系统命名空间（kube-system、arms-prom 等）不打标签即天然豁免；存量业务
   命名空间是否补打由超管按行一键决定（enforce 会拒绝不合规 Pod 的创建与
   重建，运行中的不受影响）。
+- **按集群放宽（ops PodSecurity 门控开关）**：门控默认强制（fail-closed）。
+  超管可在 Settings → Multi-Cluster 的集群编辑面板或纳管表单关闭
+  **Require PodSecurity for ops** 开关（存储为反向豁免位 `opsPsaExempt`，
+  默认 `false`=强制；零值即强制，任何未显式设置的记录都保持防护）。关闭后
+  该集群的 `ops` 直接落任意命名空间，不再要求 baseline/restricted，也无只读
+  兜底与「Ops pending」徽标。这是网关侧状态，保存**即时生效、不重启子进程**，
+  并触发一次 RBAC 对账尽快收敛。门控开启时，被拒绝的新增 `ops` 降级并入
+  只读绑定（升级永不缩权），UI 以「Ops pending」徽标提示。**安全含义**：关闭后
+  该集群 ops 用户可自建特权 Pod 直达节点 root，仅建议在可信测试集群放宽，
+  生产集群保持强制。开关仅超管可见（非超管列表视图剥离 `opsPsaExempt`）；
+  命名空间创建即 baseline 与资源视图注入不受此开关影响（那是显式管理面）。
 - **资源视图创建也默认受保护**：经 `POST /c/<name>/api/resources/apply`
   提交的 Namespace 清单（创建对话框、YAML apply、GitOps 命名空间引导），
   网关在转发前给未带 `pod-security.kubernetes.io/enforce` 的文档注入
@@ -775,7 +747,7 @@ Node 是集群级资源，namespace 授权（view/edit）天然不含 nodes 读�
 | 策略 | 行为 |
 | --- | --- |
 | `confirm`（默认） | 纯前端 UX：reviewed apply（“Create reviewed resources / Apply reviewed changes”）落地前弹窗列出集群名与目标资源清单，须本人确认 |
-| `dual` | 服务端拦截：Tier-1 写请求被原样记录进 PostgreSQL，返回 403 `approval_required`；须由**另一位**有权限的人在审批队列批准后，网关以审批人身份重放 |
+| `dual` | 服务端拦截：符合条件的 Tier-1 单资源写请求记录到 PostgreSQL，返回 403 `approval_required`；须由**另一位**有权限的人批准后，网关才以申请人身份执行 |
 
 非生产集群不携带策略（`confirmPolicy` 为空），写入直接转发。存量
 production=true 且策略为空的记录会被归一化为 `confirm`（保存/启动时）。
@@ -793,35 +765,27 @@ Confirmation policy 选择，打开生产开关即默认二次确认）。策略
 - `PUT /c/<cluster>/api/resources/{kind}/{ns}/{name}`
 - `DELETE /c/<cluster>/api/resources/{kind}/{ns}/{name}`
 
-scale、exec、port-forward、MCP 等动作类写入不在 Tier-1 内，照常转发。
-拦截是 **fail-closed** 的：请求体读不下（上限 1 MiB）或记录失败一律拒绝，
-绝不放行。目标 namespace 从 YAML 文档（多文档按 `---` 拆分）或 URL 路径段
-提取；解析失败的 apply 只能由超管审批。
+一单只处理一个资源：多文档清单、资源列表和现有 UI 标识的批量删除、重启、
+扩缩容会被拒绝，不会透传直写。普通单项 scale、exec、port-forward、MCP 等
+不在 Tier-1 内；网关也不把互不关联的单独请求识别为批量。请求体读不下
+（上限 1 MiB）、无法确定单个目标或记录失败时直接拒绝，不允许超管绕过。
 
 同一申请人重复提交完全相同的请求（集群+方法+路径+查询+体哈希）幂等返回
 同一条 pending 审批，不会堆积重复行。
 
 ### 审批与重放
 
-入口：**首页 Approvals 卡片**（全体网关用户可见，插在 HomeTop 之后、Issues
-双栏之前）。只在有待办时渲染——存在待审请求或本人 pending/failed 申请时
-才出现，无待办/加载中/拉取失败均不占首页空间。卡片分两区：
+入口：**首页 Approvals 卡片**。展示自己的申请、有权限审查的待审单以及需要
+跟进的执行结果；待审可撤销，执行中或待核对时不提供重复批准按钮。
 
-- **Writes to review**：我有资格审批的他人请求（超管见全量）。
-- **My write requests**：我自己的待办申请（pending/failed），pending 可撤销；
-  终态历史不上首页。
+提交时校验申请人的当前网关权限和 Kubernetes 写权限；批准时重新检查双方。
+审批人必须不同于申请人。非超管须对目标 namespace 持有效 `ops` 授权；
+集群级资源仅超管可提交及审批，超管也必须通过实时 Kubernetes 权限检查。
 
-审批资格（服务端强制，前端只是展示）：
-
-- 审批人 ≠ 申请人，自批永远 403；
-- 超管恒可审批；否则须对**全部**目标 namespace 持 ops 生效授权；
-- cluster-scoped / 无 namespace / 解析失败的请求仅超管可审。
-
-批准时网关向子进程 loopback 端口重建原始请求（方法/路径/查询/体/Content-Type
-逐字节保留），注入**审批人**身份头——无 Origin、无 cookie，子进程按审批人
-诚实做 RBAC/impersonation 裁决。资源自记录后发生漂移时，子进程的
-reviewed-version 护栏返回 409，审批落为 `failed` 并保留错误详情，可重试批准。
-拒绝仅记录决定（可附理由）；`failed` 之外的终态不可再改。
+批准必须先在 PostgreSQL 原子认领 `pending → executing`，再向子进程转发，
+使用**申请人**身份。撤销先成功则不会执行。明确拒绝记为 `failed`；执行超时
+或回执不明确记为 `unknown`（待核对）。两种结果均不能重新批准原单，待核对时
+须先检查实际资源再决定是否另提申请。拒绝只记录决定，可附理由。
 
 被拦截的写入在前端以内联错误/提示展示：“write held for two-person approval
 (request #N) … the Approvals panel on the Home page”。
@@ -830,7 +794,7 @@ reviewed-version 护栏返回 409，审批落为 `failed` 并保留错误详情�
 
 ```
 GET  /api/apply-requests                 # {username, admin, requests[]}（已按可见性过滤）
-POST /api/apply-requests/<id>/approve    # body {comment}；批准即重放，failed 可重试
+POST /api/apply-requests/<id>/approve    # body {comment}；仅待审可认领，按申请人身份执行
 POST /api/apply-requests/<id>/reject     # body {comment}
 POST /api/apply-requests/<id>/cancel     # 仅本人 pending（超管可代撤）
 ```
@@ -840,8 +804,8 @@ POST /api/apply-requests/<id>/cancel     # 仅本人 pending（超管可代撤�
 策略时服务端默认补 `confirm`，非生产集群策略必为空）。
 
 存储：`radar_mc_apply_requests`（外键级联随集群删除），部分唯一索引保证
-同一请求只有一条 pending；状态机 `pending → applied / rejected / failed /
-cancelled`，`failed → applied`（重试）。审批留痕 reviewer / review_comment /
+同一请求只有一条 pending。状态机：`pending → executing / rejected / cancelled`；
+`executing → applied / failed / unknown`。审批留痕 reviewer / review_comment /
 apply_error / reviewed_at。
 
 ## YAML 编辑的字段删除补全（SSA 卡住字段）
@@ -881,19 +845,19 @@ kubeconfig，**不是**子进程的逐用户 impersonate。但它**仅在子进�
 
 ## API Tokens（MCP/API 客户端长效凭据）
 
-浏览器会话 cookie 只有 4 小时 TTL（滑动续期也依赖浏览器认 Set-Cookie），
-MCP/API 这类静态 header 客户端拿不住。网关为此签发**个人访问令牌
-（PAT）**：以签发者身份行事的长效 Bearer 凭据，可设绝对寿命、可随时吊销。
+浏览器会话 Cookie 保留 4 小时滑动续期，自最近一次成功认证起最长 12 小时。
+MCP/API 客户端可使用网关签发的**个人访问令牌（PAT）**：以签发者身份行事的
+Bearer 凭据，必须设置有效期，也可随时吊销。
 
 - **创建入口**：首页 MCP 弹窗（MCP Server）内的 API tokens 段——令牌管理的
   唯一入口，不在 Settings 中（所有网关登录用户可见，管理自己的令牌；
   超管额外看到全量列表并可吊销任何人的令牌）。填名称 + 选有效期
-  （永不过期 / 30 天 / 90 天 / 1 年），明文**仅在创建响应中展示一次**，
+  （30 天 / 90 天 / 1 年，必选），明文**仅在创建响应中展示一次**，
   面板提供复制令牌 / 复制完整 `Authorization` 头 / 含当前 MCP 端点的
   可直接粘贴客户端配置（mcpServers JSON）。
 - **格式与存储**：明文 `radar_pat_` + 64 位 hex（32 随机字节）；PG
   `radar_mc_tokens` 表只存 SHA-256 哈希（主键）与公开短 id，库内无明文。
-  每用户上限 20 个；签发时快照当时的 OIDC groups。
+  每用户上限 20 个；令牌不保存组快照，每次请求读取服务端当前身份。
 - **使用**：数据面 `/c/<集群名>/…`（含 `/mcp`）带
   `Authorization: Bearer radar_pat_…` 即可，无需 cookie：
 
@@ -903,8 +867,8 @@ MCP/API 这类静态 header 客户端拿不住。网关为此签发**个人访�
   ```
 
 - **权限语义**：令牌等同签发者本人——集群可见性、命名空间 RBAC、审计
-  身份全部沿用现有授权体系；超管的令牌同样走 cluster-admin。令牌**不会**
-  触发首登自举（超管名单不因 PAT 变化）。
+  身份全部沿用现有授权体系；超管的令牌同样走 cluster-admin。PAT 不触发
+  SSO 同步，账号停用后拒绝使用已有令牌发起的新请求。
 - **吊销即时生效**：删行即失效（每请求查库，无缓存窗口）；过期在 SQL
   层强制（`expires_at` 到期即拒）。`last_used_at` 每 5 分钟节流更新，
   供面板展示活跃度。
@@ -919,7 +883,7 @@ MCP/API 这类静态 header 客户端拿不住。网关为此签发**个人访�
 ```
 GET    /api/me/tokens           # 本人令牌列表（不含明文）
 POST   /api/me/tokens           # {"name","expiresInDays"} → 201 {token,plaintext}；
-                                # expiresInDays 0=永不过期，1-3650；超上限 409
+                                # expiresInDays 必填，1–3650 天；无效期限返回 400
 DELETE /api/me/tokens/<id>      # 吊销本人令牌
 GET    /api/tokens              # 全量令牌（仅超管）
 DELETE /api/tokens/<id>         # 吊销任意用户令牌（仅超管）
@@ -984,13 +948,12 @@ GET    /api/acr/tags?cluster=<name>&namespace=<ns>&repo=<repo>
   （项目成员、命名空间关联，均带 cluster 列）、`radar_mc_user_namespaces`
   （直接授权）、`radar_mc_tokens`（API 令牌：只存 SHA-256 哈希，见
   API Tokens 章节）。授权表外键均 `ON DELETE CASCADE`：删项目/删集群自动
-  清理关联行。**存量迁移**：旧版全局项目表在网关启动时自动按命名空间
-  关联拆分为每集群一份项目（成员随之复制）；无任何关联的旧项目无法
-  归属集群，会被丢弃并记入网关日志。
-- 子进程 Timeline 表：`radar_timeline_*`，按 kubeconfig context 名
-  （`cluster_context` 列）逻辑隔离。**两个集群若共用同一 context 名会共享
-  Timeline 数据**，请为每个集群使用不同 context，或每集群独立 database。
-- Timeline retention 清理是全局的：共享库的所有集群需接受同一保留策略。
+  清理关联行。本版按空数据库、空状态目录和新签发凭据安装，不支持从旧版网关库就地升级。
+- 子进程 Timeline 表：`radar_timeline_*`。网关在同一 PostgreSQL 中为每条
+  纳管记录按不可变 ID 创建专属 schema；子进程仅在该 schema 内建表、读写和
+  清理保留期数据。相同的 kubeconfig context 不会共享历史，无须改 context。
+- 重启或更新集群凭据沿用原 schema。卸载先停止子进程，再清理目标 schema；
+  清理失败可重试，同名重纳管不沿用旧历史。
 
 ## 安全注意：子进程端口不可暴露
 
@@ -1004,11 +967,9 @@ GET    /api/acr/tags?cluster=<name>&namespace=<ns>&repo=<repo>
 - 因此：不要把子进程端口发布到容器外（docker `-p` / NodePort / hostPort）、
   不要做端口转发到公网、不要把子进程的 `--listen-address` 改成非回环地址。
   网关（`--listen-address` + `--public-url`）是唯一合法入口。
-- 子进程只绑回环，远程无法直达；但**同一台主机上的其他本地进程/用户**可以
-  直连并伪造身份头。共享主机部署时请确保主机访问本身受控。
-- 已评估过的加固方向（未实施）：网关↔子进程共享密钥签名头（防身份伪造，
-  上游约 25 行加性改动）、Unix domain socket 替代 TCP（端口彻底消失）。
-  需要时可在此基础上叠加。
+- 回环监听不隔离同一主机或网络命名空间内的其他进程。本版限单网关、持久化
+  `--state-dir`，运行于独占主机或隔离网络。开放共享生产环境前，须先完成
+  网关到子进程的通道认证；本版没有改动子进程传输协议。
 
 ## 构建
 

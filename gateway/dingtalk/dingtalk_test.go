@@ -385,7 +385,8 @@ func TestDingTalkLogoutClearsSession(t *testing.T) {
 // loginHandler interface (no OIDC handler involved).
 func TestDingTalkGatewayRoutes(t *testing.T) {
 	h := dingtalkTestHandler(t, dingtalkTokenOK, dingtalkMeOK)
-	gw, err := newGateway(nil, "test-secret", time.Hour, h)
+	repo := newMemRepo()
+	gw, err := newGateway(newSupervisor(testConfig(t), repo), "test-secret", 4*time.Hour, h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,6 +394,33 @@ func TestDingTalkGatewayRoutes(t *testing.T) {
 	gw.ServeHTTP(rec, httptest.NewRequest("GET", "/auth/login", nil))
 	if rec.Code != http.StatusFound || !strings.Contains(rec.Header().Get("Location"), "login.dingtalk.com") {
 		t.Fatalf("gateway /auth/login code=%d location=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	rec = httptest.NewRecorder()
+	gw.ServeHTTP(rec, loginThenCallback(t, h))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("callback status=%d: %s", rec.Code, rec.Body)
+	}
+	r := httptest.NewRequest("GET", "/api/admins/me", nil)
+	for _, c := range rec.Result().Cookies() {
+		if c.Value != "" {
+			r.AddCookie(c)
+		}
+	}
+	if session := gw.browserSession(r); session == nil || session.User.Username != "zhangsan@example.com" || time.Until(sessionDeadline(session)) < 11*time.Hour {
+		t.Fatalf("gateway callback did not persist the identity or issue a bounded session: %+v", session)
+	}
+	if err := repo.SetUserDisabled("zhangsan@example.com", true); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	gw.ServeHTTP(rec, loginThenCallback(t, h))
+	if rec.Code != http.StatusForbidden || rec.Header().Get("Location") != "" {
+		t.Fatalf("disabled callback status=%d location=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	for _, c := range rec.Result().Cookies() {
+		if strings.HasPrefix(c.Name, pkgauth.DefaultCookieName) && c.Value != "" {
+			t.Fatal("disabled callback issued a session")
+		}
 	}
 }
 

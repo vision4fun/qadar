@@ -7,14 +7,26 @@ import { EditDeploymentAction } from './EditDeploymentAction'
 
 vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
 
-// The shared dialog and data hooks are upstream wiring, not this component's
-// subject: stub them and capture what the guided flow hands over.
-const editor: { props: any } = { props: null }
+// 大多数用例直接检查传给编辑器的清单；提交回归则走真实的两层审查对话框。
+const editor: { props: any; real: boolean } = { props: null, real: false }
+const requests = vi.hoisted(() => ({ preview: vi.fn(), apply: vi.fn() }))
 // workloadRef Rollout 解析需要 deployments 列表；按用例填充。
-const state = vi.hoisted(() => ({ deployments: [] as any[] }))
+const state = vi.hoisted(() => ({ deployments: [] as any[], scalerLists: {} as Record<string, any[]> }))
+vi.mock('@radar-web/api/apiResources', () => ({
+  useAPIResources: () => ({ data: Object.keys(state.scalerLists).map((name) => ({ name, group: 'autoscaling.alibabacloud.com' })) }),
+}))
 vi.mock('@radar-web/api/client', () => ({
   useNamespaces: () => ({ data: [{ name: 'prod' }], isError: false }),
-  useResources: () => ({ data: state.deployments }),
+  useResources: (kind: string) => ({ data: kind === 'deployments' ? state.deployments : state.scalerLists[kind] }),
+  usePreviewResources: () => ({ mutateAsync: requests.preview, isPending: false }),
+  useApplyResource: () => ({ mutateAsync: requests.apply, isPending: false }),
+  fetchYamlSchemas: vi.fn(),
+}))
+vi.mock('@radar-web/contexts/CapabilitiesContext', () => ({
+  useCapabilitiesContext: () => ({ features: { yamlReview: true } }),
+}))
+vi.mock('./productionPolicy', () => ({
+  useProductionPolicy: () => ({ policy: '', pending: null }),
 }))
 // ACR 镜像级联 combobox 另有专测（AcrImagePicker.test.tsx），依赖 react-query；
 // 此处 stub 但保留输入契约（Image 字段的输入框来自该组件）。
@@ -31,11 +43,24 @@ vi.mock('./SecretEnvEditor', () => ({
 vi.mock('@radar-web/context/ConnectionContext', () => ({
   useConnection: () => ({ connection: { context: 'demo' } }),
 }))
-vi.mock('@radar-web/components/shared/CreateResourceDialog', () => ({
-  CreateResourceDialog: (props: any) => {
-    editor.props = props
-    return <pre data-testid="yaml-editor">{props.initialYaml}</pre>
-  },
+vi.mock('@radar-web/components/shared/CreateResourceDialog', async (importOriginal) => {
+  const { CreateResourceDialog } = await importOriginal<typeof import('@radar-web/components/shared/CreateResourceDialog')>()
+  return {
+    CreateResourceDialog: (props: any) => {
+      editor.props = props
+      return editor.real ? <CreateResourceDialog {...props} /> : <pre data-testid="yaml-editor">{props.initialYaml}</pre>
+    },
+  }
+})
+vi.mock('@skyhook-io/k8s-ui/components/ui/YamlEditor', () => ({
+  YamlEditor: () => null,
+}))
+vi.mock('@skyhook-io/k8s-ui/components/ui/YamlReview', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@skyhook-io/k8s-ui/components/ui/YamlReview')>(),
+  YamlReview: ({ submittedYaml, onApply }: { submittedYaml: string; onApply: () => void }) => <>
+    <pre data-testid="reviewed-yaml">{submittedYaml}</pre>
+    <button type="button" onClick={onApply}>Apply reviewed changes</button>
+  </>,
 }))
 
 const live = (): any => ({
@@ -72,12 +97,22 @@ const live = (): any => ({
   status: { replicas: 2 },
 })
 
+const replicaPreview = (baseline: number, predicted: number) => ({
+  index: 0, apiVersion: 'apps/v1', kind: 'Deployment', name: 'checkout-api', namespace: 'prod',
+  status: 'accepted', action: 'update', reviewedResourceVersion: '100',
+  baselineYaml: `spec: { replicas: ${baseline} }`, predictedYaml: `spec: { replicas: ${predicted} }`,
+})
+
 let container: HTMLDivElement
 let root: ReturnType<typeof createRoot>
 
 beforeEach(() => {
   editor.props = null
+  editor.real = false
+  requests.preview.mockReset()
+  requests.apply.mockReset()
   state.deployments = []
+  state.scalerLists = {}
   container = document.createElement('div')
   document.body.appendChild(container)
   root = createRoot(container)
@@ -193,6 +228,102 @@ describe('EditDeploymentAction', () => {
     // HPA is a separate resource in the edit flow.
     expect(document.body.textContent).not.toContain('Metric scaling (HorizontalPodAutoscaler)')
     expect(button('Review manifest')).toBeTruthy()
+  })
+
+  it.each([
+    ['horizontalpodautoscalers', 'HorizontalPodAutoscaler'],
+    ['cronhorizontalpodautoscalers', 'CronHorizontalPodAutoscaler'],
+    ['advancedhorizontalpodautoscalers', 'AdvancedHorizontalPodAutoscaler'],
+  ])('locks replicas for %s but still lets the user review other edits', async (plural, kind) => {
+    state.scalerLists[plural] = [{
+      metadata: { namespace: 'prod', name: 'checkout-scaler' },
+      spec: { scaleTargetRef: { kind: 'Deployment', apiVersion: 'apps/v1', name: 'checkout-api' } },
+    }]
+    await openWizard()
+    const replicas = control('Replicas')
+    expect(replicas.disabled).toBe(true)
+    expect(replicas.value).toBe('2')
+    expect(document.getElementById(replicas.getAttribute('aria-describedby')!)?.textContent).toBe(
+      `Manual scaling is disabled because replicas are controlled by ${kind} prod/checkout-scaler. Manage scaling there instead.`,
+    )
+    await setField('Image', 'nginx:1.28')
+    await click('Review manifest')
+    const manifest = yaml.parse(editor.props.initialYaml)
+    expect(manifest.spec).not.toHaveProperty('replicas')
+    expect(manifest.spec.template.spec.containers[0].image).toBe('nginx:1.28')
+    expect(() => editor.props.validateManifest(editor.props.initialYaml)).not.toThrow()
+    manifest.spec.replicas = 2
+    expect(() => editor.props.validateManifest(yaml.stringify(manifest))).toThrow('Remove spec.replicas')
+
+    const draft = editor.props.initialYaml
+    const preview = replicaPreview(2, 2)
+    expect(editor.props.validatePreview({ documents: [preview] }, draft)).toBeUndefined()
+    expect(() => editor.props.validatePreview({ documents: [replicaPreview(2, 1)] }, draft)).toThrow('would change autoscaled replicas')
+  })
+
+  it('omits unchanged replicas even after the CronHPA was deleted and the live replica count moved', async () => {
+    await openWizard()
+    const updated = live()
+    updated.spec.replicas = 0
+    await render(updated)
+    await setField('Image', 'nginx:1.28')
+    await click('Review manifest')
+    const draft = editor.props.initialYaml
+    expect(yaml.parse(draft).spec).not.toHaveProperty('replicas')
+    expect(yaml.parse(draft).spec.template.spec.containers[0].image).toBe('nginx:1.28')
+    expect(editor.props.validatePreview({ documents: [replicaPreview(0, 0)] }, draft)).toBeUndefined()
+    expect(() => editor.props.validatePreview({ documents: [] }, draft)).toThrow('Cannot verify')
+    expect(() => editor.props.validatePreview({ documents: [{ ...replicaPreview(0, 0), reviewedResourceVersion: undefined }] }, draft)).toThrow('Cannot verify')
+  })
+
+  it('restores the dry-run baseline replica count only if omitting it would reset it', async () => {
+    await openWizard()
+    await setField('Image', 'nginx:1.28')
+    await click('Review manifest')
+    const draft = editor.props.initialYaml
+    const predictedReset = { documents: [replicaPreview(0, 1)] }
+    const retry = editor.props.validatePreview(predictedReset, draft)
+    expect(yaml.parse(retry).spec.replicas).toBe(0)
+    expect(yaml.parse(retry).spec.template.spec.containers[0].image).toBe('nginx:1.28')
+    expect(editor.props.validatePreview({ documents: [replicaPreview(0, 0)] }, retry, true)).toBeUndefined()
+    expect(() => editor.props.validatePreview({ documents: [replicaPreview(3, 0)] }, retry, true)).toThrow('would change replicas')
+    expect(() => editor.props.validatePreview(predictedReset, `# 手工修改的清单\n${draft}`)).toThrow('would change replicas')
+  })
+
+  it('submits the exact manifest and resource version from the second preview', async () => {
+    editor.real = true
+    requests.preview
+      .mockResolvedValueOnce({ documents: [replicaPreview(0, 1)], context: 'demo', nonAtomic: false })
+      .mockResolvedValueOnce({ documents: [{ ...replicaPreview(0, 0), reviewedResourceVersion: '101' }], context: 'demo', nonAtomic: false })
+    requests.apply.mockResolvedValueOnce([{ kind: 'Deployment', namespace: 'prod', name: 'checkout-api' }])
+    await openWizard()
+    await setField('Image', 'nginx:1.28')
+    await click('Review manifest')
+    await click('Review')
+    expect(requests.preview).toHaveBeenCalledTimes(2)
+    expect(yaml.parse(requests.preview.mock.calls[0][0].yaml).spec).not.toHaveProperty('replicas')
+    const reviewed = requests.preview.mock.calls[1][0].yaml
+    expect(yaml.parse(reviewed).spec.replicas).toBe(0)
+    expect(document.querySelector('[data-testid="reviewed-yaml"]')?.textContent).toBe(reviewed)
+    expect(requests.apply).not.toHaveBeenCalled()
+    await click('Apply reviewed changes')
+    expect(requests.apply).toHaveBeenCalledExactlyOnceWith({
+      yaml: reviewed, mode: 'apply', dryRun: false, force: false, reviewedContext: 'demo', reviewedResourceVersions: { 0: '101' },
+    })
+  })
+
+  it('directs explicit changes blocked by stale /scale ownership to Scale without hiding other conflicts', async () => {
+    await openWizard()
+    expect(control('Replicas').disabled).toBe(false)
+    await setField('Replicas', '3')
+    await click('Review manifest')
+    const draft = editor.props.initialYaml
+    expect(yaml.parse(draft).spec.replicas).toBe(3)
+    expect(editor.props.validatePreview({ documents: [replicaPreview(2, 3)] }, draft)).toBeUndefined()
+    const rejected = { ...replicaPreview(2, 3), status: 'rejected' }
+    const error = 'failed to apply resource: Apply failed with 1 conflict: conflict with "kubernetes-cronhpa-controller" with subresource "scale" using apps/v1: .spec.replicas'
+    expect(() => editor.props.validatePreview({ documents: [{ ...rejected, error }] }, draft)).toThrow('Use the workload’s Scale action')
+    expect(editor.props.validatePreview({ documents: [{ ...rejected, error: error.replace('.spec.replicas', '.spec.template') }] }, draft)).toBeUndefined()
   })
 
   it('hands an apply-mode manifest that keeps everything the form does not cover', async () => {
@@ -315,5 +446,21 @@ describe('EditDeploymentAction', () => {
     expect(out.spec.strategy.canary.steps).toEqual([{ setWeight: 25 }, { pause: {} }])
     expect(out.spec.template.spec.containers[0].image).toBe('nginx:1.28')
     expect(out.spec.workloadRef).toBeUndefined()
+  })
+
+  it('keeps CPU and memory in the original units in the Rollout manifest when only replicas change', async () => {
+    const inline = rollout()
+    delete inline.spec.workloadRef
+    inline.spec.replicas = 2
+    inline.spec.selector = live().spec.selector
+    inline.spec.template = live().spec.template
+    const resources = { limits: { cpu: '1', memory: '1Gi' }, requests: { cpu: '1', memory: '1Gi' } }
+    inline.spec.template.spec.containers[0].resources = resources
+    await openWizard(inline, 'Edit Rollout')
+    await setField('Replicas', '3')
+    await click('Review manifest')
+    const out = yaml.parse(editor.props.initialYaml)
+    expect(out.spec.replicas).toBe(3)
+    expect(out.spec.template.spec.containers[0].resources).toEqual(resources)
   })
 })

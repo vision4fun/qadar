@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -56,21 +58,15 @@ type NamespaceGrant struct {
 // EffectiveGrant is the resolved permission of one user on one namespace:
 // the highest role across every project membership and direct grant.
 // Super admins are excluded — their reach comes from cluster-admin.
+// Gated is an API-only annotation (never set by the SQL resolution or the
+// RBAC sync): true when an ops grant's namespace refuses ops via the PSA
+// gate, so the grant currently falls back to read-only. The UI warns on it.
 type EffectiveGrant struct {
 	Username  string `json:"username"`
 	Cluster   string `json:"cluster"`
 	Namespace string `json:"namespace"`
 	Role      string `json:"role"`
-}
-
-// TouchUser registers the user on first sight and refreshes last_login_at.
-// Membership rows deliberately carry no user foreign key: admins can
-// pre-provision grants before a user's first login.
-func (s *pgStore) TouchUser(username string) error {
-	_, err := s.db.Exec(
-		`INSERT INTO radar_mc_users (username) VALUES ($1)
-		 ON CONFLICT (username) DO UPDATE SET last_login_at = now()`, username)
-	return err
+	Gated     bool   `json:"gated,omitempty"`
 }
 
 // KnownUser is one user the gateway knows about: registered at login or
@@ -315,6 +311,27 @@ func (s *pgStore) EffectiveGrants(cluster string) ([]EffectiveGrant, error) {
 	return out, rows.Err()
 }
 
+func (s *pgStore) ProjectOpsNamespaces(ctx context.Context, cluster, username string) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT DISTINCT pn.namespace
+		FROM radar_mc_project_members m
+		JOIN radar_mc_project_namespaces pn ON pn.cluster = m.cluster AND pn.project = m.project
+		WHERE m.cluster = $1 AND m.username = $2 AND m.role = 'ops'`, cluster, username)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var ns string
+		if err := rows.Scan(&ns); err != nil {
+			return nil, err
+		}
+		out[ns] = true
+	}
+	return out, rows.Err()
+}
+
 // UserClusters lists the clusters where the user holds at least one grant
 // (through a project or directly) — the gateway's cluster visibility gate.
 func (s *pgStore) UserClusters(username string) ([]string, error) {
@@ -383,71 +400,99 @@ func (s *pgStore) GrantsFingerprint() (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// ReconcileSSOMemberships makes the user's sso-sourced memberships exactly
-// the desired map ([cluster, project] → role), leaving manual rows untouched.
-// Projects must already exist (the caller creates missing ones). Returns
-// whether anything changed, so the caller can trigger an RBAC reconcile only
-// then.
-func (s *pgStore) ReconcileSSOMemberships(username string, desired map[[2]string]string) (bool, error) {
-	current := map[[2]string]string{}
-	rows, err := s.db.Query(
-		`SELECT cluster, project, role FROM radar_mc_project_members WHERE username = $1 AND source = 'sso'`, username)
+// RecordLogin 在同一事务更新权威身份与自动成员关系。用户行串行化同一账号的
+// 登录和停用操作；nil desired 表示只更新身份，冻结已有 SSO 成员关系。
+func (s *pgStore) RecordLogin(username string, groups []string, desired map[[2]string]string) (bool, error) {
+	if groups == nil {
+		groups = []string{}
+	}
+	encoded, err := json.Marshal(groups)
 	if err != nil {
 		return false, err
-	}
-	for rows.Next() {
-		var cluster, project, role string
-		if err := rows.Scan(&cluster, &project, &role); err != nil {
-			rows.Close()
-			return false, err
-		}
-		current[[2]string{cluster, project}] = role
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return false, err
-	}
-	changed := false
-	for key, role := range current {
-		if want, ok := desired[key]; !ok || want != role {
-			changed = true
-			break
-		}
-	}
-	if !changed {
-		for key, role := range desired {
-			if current[key] != role {
-				changed = true
-				break
-			}
-		}
-	}
-	if !changed {
-		return false, nil
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
-	for key := range current {
-		if _, ok := desired[key]; !ok {
-			if _, err := tx.Exec(
-				`DELETE FROM radar_mc_project_members WHERE username = $1 AND cluster = $2 AND project = $3 AND source = 'sso'`, username, key[0], key[1]); err != nil {
-				return false, err
-			}
-		}
-	}
-	for key, role := range desired {
-		if _, err := tx.Exec(
-			`INSERT INTO radar_mc_project_members (cluster, project, username, role, source) VALUES ($1, $2, $3, $4, 'sso')
-			 ON CONFLICT (cluster, project, username) DO UPDATE SET role = EXCLUDED.role
-			 WHERE radar_mc_project_members.source = 'sso'`, key[0], key[1], username, role); err != nil {
-			return false, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
+	var active string
+	err = tx.QueryRow(`INSERT INTO radar_mc_users (username, last_login_at, identity_groups)
+		VALUES ($1, now(), $2::jsonb)
+		ON CONFLICT (username) DO UPDATE SET last_login_at = now(), identity_groups = EXCLUDED.identity_groups
+		WHERE NOT radar_mc_users.disabled RETURNING username`, username, string(encoded)).Scan(&active)
+	if err != nil {
 		return false, err
 	}
-	return true, nil
+	if desired == nil {
+		return false, tx.Commit()
+	}
+
+	type membership struct {
+		Cluster string `json:"cluster"`
+		Project string `json:"project"`
+		Role    string `json:"role"`
+	}
+	wanted := make([]membership, 0, len(desired))
+	for key, role := range desired {
+		wanted = append(wanted, membership{key[0], key[1], role})
+	}
+	wantJSON, err := json.Marshal(wanted)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`INSERT INTO radar_mc_projects (cluster, name, description)
+		SELECT w.cluster, w.project, 'auto-created from SSO group'
+		FROM jsonb_to_recordset($1::jsonb) AS w(cluster text, project text, role text)
+		JOIN radar_mc_clusters c ON c.name = w.cluster AND NOT c.removing
+		ORDER BY w.cluster, w.project ON CONFLICT (cluster, name) DO NOTHING`, string(wantJSON)); err != nil {
+		return false, err
+	}
+	removed, err := tx.Exec(`DELETE FROM radar_mc_project_members m
+		WHERE m.username = $1 AND m.source = 'sso' AND NOT EXISTS (
+			SELECT 1 FROM jsonb_to_recordset($2::jsonb) AS w(cluster text, project text, role text)
+			JOIN radar_mc_clusters c ON c.name = w.cluster AND NOT c.removing
+			WHERE w.cluster = m.cluster AND w.project = m.project
+		)`, username, string(wantJSON))
+	if err != nil {
+		return false, err
+	}
+	written, err := tx.Exec(`INSERT INTO radar_mc_project_members (cluster, project, username, role, source)
+		SELECT w.cluster, w.project, $1, w.role, 'sso'
+		FROM jsonb_to_recordset($2::jsonb) AS w(cluster text, project text, role text)
+		JOIN radar_mc_projects p ON p.cluster = w.cluster AND p.name = w.project
+		JOIN radar_mc_clusters c ON c.name = w.cluster AND NOT c.removing
+		ORDER BY w.cluster, w.project
+		ON CONFLICT (cluster, project, username) DO UPDATE SET role = EXCLUDED.role
+		WHERE radar_mc_project_members.source = 'sso' AND radar_mc_project_members.role <> EXCLUDED.role`, username, string(wantJSON))
+	if err != nil {
+		return false, err
+	}
+	deleted, err := removed.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	updated, err := written.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return deleted+updated > 0, tx.Commit()
+}
+
+func (s *pgStore) IdentityGroups(username string) ([]string, error) {
+	var raw []byte
+	if err := s.db.QueryRow(`SELECT identity_groups FROM radar_mc_users
+		WHERE username = $1 AND NOT disabled AND identity_groups IS NOT NULL`, username).Scan(&raw); err != nil {
+		return nil, err
+	}
+	var groups []string
+	if err := json.Unmarshal(raw, &groups); err != nil {
+		return nil, err
+	}
+	return groups, nil
+}
+
+func (s *pgStore) SetUserDisabled(username string, disabled bool) error {
+	_, err := s.db.Exec(`INSERT INTO radar_mc_users (username, disabled) VALUES ($1, $2)
+		ON CONFLICT (username) DO UPDATE SET disabled = EXCLUDED.disabled`, username, disabled)
+	return err
 }

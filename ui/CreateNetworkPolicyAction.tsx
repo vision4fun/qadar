@@ -9,7 +9,7 @@ import { useState } from 'react'
 import { Shield, Minus } from 'lucide-react'
 import yaml from 'yaml'
 import { ActionConfirmDialog, ConfirmDialog } from '@skyhook-io/k8s-ui'
-import { useResources } from '@radar-web/api/client'
+import { useNamespaces, useResources } from '@radar-web/api/client'
 import { useAPIResources } from '@radar-web/api/apiResources'
 import { useConnection } from '@radar-web/context/ConnectionContext'
 import { CreateResourceDialog } from '@radar-web/components/shared/CreateResourceDialog'
@@ -104,13 +104,18 @@ function NetworkPolicyDialog({ initial, defaultName, lockNamespace, viaRollout, 
   const gnpServed = (apiResources ?? []).some((r: any) => r.group === ACK_POLICY_GROUP && r.name === 'globalnetworkpolicies')
   const isGNP = form.kind === 'GlobalNetworkPolicy'
 
-  // 命名空间全量列表（全局入口）；工作负载参考列表（选定 ns 后）。
-  const nsList = useResources<any>('namespaces', undefined, undefined, { enabled: !lockNamespace })
-  const nsOptions = (nsList.data ?? []).map((n: any) => n.metadata?.name).filter(Boolean).sort()
-  const pickWorkloads = !lockNamespace && !isGNP && Boolean(form.namespace)
-  const deployments = useResources<any>('deployments', form.namespace, 'apps', { enabled: pickWorkloads })
-  const statefulsets = useResources<any>('statefulsets', form.namespace, 'apps', { enabled: pickWorkloads })
-  const daemonsets = useResources<any>('daemonsets', form.namespace, 'apps', { enabled: pickWorkloads })
+  // 与拓扑筛选共用可见命名空间，不需要读取集群级 Namespace 对象。
+  const nsList = useNamespaces()
+  const nsOptions = nsList.isError ? [] : (nsList.data ?? []).map((ns) => ns.name).sort()
+  const namespace = lockNamespace || nsOptions.includes(form.namespace) ? form.namespace : ''
+  const namespaceStatus = !lockNamespace && !isGNP && nsOptions.length === 0
+    ? nsList.isPending ? 'Loading namespaces…'
+      : nsList.isError ? 'Could not load namespaces for NetworkPolicy.' : 'No accessible namespaces for NetworkPolicy.'
+    : undefined
+  const pickWorkloads = !lockNamespace && !isGNP && Boolean(namespace)
+  const deployments = useResources<any>('deployments', namespace, 'apps', { enabled: pickWorkloads })
+  const statefulsets = useResources<any>('statefulsets', namespace, 'apps', { enabled: pickWorkloads })
+  const daemonsets = useResources<any>('daemonsets', namespace, 'apps', { enabled: pickWorkloads })
   const workloadOptions = [
     ...(deployments.data ?? []).map((w: any) => ({ name: w.metadata?.name, kind: 'Deployment', obj: w })),
     ...(statefulsets.data ?? []).map((w: any) => ({ name: w.metadata?.name, kind: 'StatefulSet', obj: w })),
@@ -118,7 +123,7 @@ function NetworkPolicyDialog({ initial, defaultName, lockNamespace, viaRollout, 
   ].filter((w) => w.name)
 
   // 同名策略认领：可建模 → apply 更新；不可建模 → 拦截，避免表单覆写丢字段。
-  const netpols = useResources<any>('networkpolicies', form.namespace, 'networking.k8s.io', { enabled: !isGNP && Boolean(form.namespace) })
+  const netpols = useResources<any>('networkpolicies', namespace, 'networking.k8s.io', { enabled: !isGNP && Boolean(namespace) })
   const gnps = useResources<any>('globalnetworkpolicies', undefined, ACK_POLICY_GROUP, { enabled: isGNP && gnpServed })
   const collision = ((isGNP ? gnps.data : netpols.data) ?? []).find((p: any) => p?.metadata?.name === form.name.trim() && form.name.trim())
   const existing = collision && formFromPolicy(collision) ? collision : undefined
@@ -158,12 +163,12 @@ function NetworkPolicyDialog({ initial, defaultName, lockNamespace, viaRollout, 
   const egressNoDns = form.egressOn && form.egress.length > 0 && !form.egress.some((r) =>
     r.ports.length === 0 || r.ports.some((p) => p.port.trim() === '' || p.port.trim() === '53'))
   const clusterWide = isGNP && form.podAll && form.nsScope === 'all'
-  const issue = policyFormIssue(form)
+  const issue = namespaceStatus ?? policyFormIssue({ ...form, namespace })
     ?? (!gnpServed && isGNP ? 'This cluster does not serve the ACK GlobalNetworkPolicy CRD. Install the Poseidon component (0.5.1+) with ACK NetworkPolicy enabled, on Terway 1.9.4+.' : undefined)
     ?? (collision && !existing ? 'A policy with this name exists but uses fields this wizard cannot edit. Pick another name, or edit its YAML directly.' : undefined)
 
   if (contextChanged) return <ActionConfirmDialog open onClose={onClose} onConfirm={() => {}} title="Network Policy" subject={{ kind: form.kind, namespace: form.namespace, name: form.name || 'new policy' }} context={context || undefined} effect="The Kubernetes context changed." confirmLabel="Review manifest" disabledReason="Close this dialog and start again in the current context." />
-  if (replace) return <ConfirmDialog open onClose={() => setReplace(false)} onConfirm={() => { setManifest(generate(form)); setManifestForm(form); setReplace(false); setEditing(true) }} variant="warning" showWarning={false} title="Replace the current manifest?" message="Rebuilding uses your setup choices and discards the edited YAML." confirmLabel="Replace manifest" cancelLabel="Keep editing setup" />
+  if (replace) return <ConfirmDialog open onClose={() => setReplace(false)} onConfirm={() => { setManifest(generate(form)); setManifestForm(form); setReplace(false); setEditing(true) }} variant="warning" showWarning={false} title="Replace the current manifest?" message="Rebuilding uses your setup choices and discards the edited YAML." confirmLabel="Replace manifest" cancelLabel="Keep editing setup" confirmDisabled={Boolean(issue)} details={issue} />
   if (editing && manifest !== null) return <CreateResourceDialog
     open
     onClose={onClose}
@@ -186,11 +191,11 @@ function NetworkPolicyDialog({ initial, defaultName, lockNamespace, viaRollout, 
     onClose={onClose}
     onConfirm={issue ? undefined : review}
     title={`${existing ? 'Update' : 'Create'} ${form.kind}`}
-    subject={{ kind: form.kind, namespace: isGNP ? '' : form.namespace, name: form.name.trim() || 'new policy' }}
+    subject={{ kind: form.kind, namespace: isGNP ? '' : namespace, name: form.name.trim() || 'new policy' }}
     context={context || undefined}
     effect="Build the policy from a scenario or custom rules, then review the exact manifest before anything is written."
     confirmLabel="Review manifest"
-    incompleteReason={issue}
+    incompleteReason={namespaceStatus ? undefined : issue}
     notes={[
       'ipBlock matches addresses outside the cluster only (Terway eBPF); use Pod/namespace selectors for in-cluster traffic.',
       'A direction enabled with no rules denies all traffic in that direction.',
@@ -228,15 +233,25 @@ function NetworkPolicyDialog({ initial, defaultName, lockNamespace, viaRollout, 
       {!isGNP && (lockNamespace ? (
         <p className="text-xs text-theme-text-tertiary">Namespace: <span className="font-mono text-theme-text-secondary">{form.namespace}</span></p>
       ) : (
-        <label className="block">
-          <span className="text-xs font-medium text-theme-text-secondary">Namespace</span>
-          <select aria-label="Policy namespace" className={`${MINI} mt-1`} value={form.namespace} onChange={(e) => set({ namespace: e.target.value })}>
-            <option value="">Select a namespace</option>
-            {nsOptions.map((ns: string) => <option key={ns} value={ns}>{ns}</option>)}
-          </select>
-        </label>
+        <div>
+          <label className="block">
+            <span className="text-xs font-medium text-theme-text-secondary">Namespace</span>
+            <select
+              aria-label="Policy namespace"
+              aria-describedby={namespaceStatus ? 'gw-netpol-namespace-status' : undefined}
+              className={`${MINI} mt-1 disabled:opacity-60`}
+              value={namespace}
+              disabled={nsOptions.length === 0}
+              onChange={(e) => set({ namespace: e.target.value })}
+            >
+              <option value="">Select a namespace</option>
+              {nsOptions.map((ns) => <option data-no-translate key={ns} value={ns}>{ns}</option>)}
+            </select>
+          </label>
+          {namespaceStatus && <p id="gw-netpol-namespace-status" role="status" className="mt-1 text-xs text-theme-text-secondary">{namespaceStatus}</p>}
+        </div>
       ))}
-      {!lockNamespace && !isGNP && form.namespace && workloadOptions.length > 0 && (
+      {pickWorkloads && workloadOptions.length > 0 && (
         <label className="block">
           <span className="text-xs font-medium text-theme-text-secondary">Reference workload</span>
           <select aria-label="Reference workload" className={`${MINI} mt-1`} value="" onChange={(e) => referenceWorkload(e.target.value)}>

@@ -24,6 +24,9 @@ interface NamespaceGrant {
   cluster: string
   namespace: string
   role: GrantRole
+  // gated marks an ops grant the cluster's PSA gate refuses (namespace has no
+  // baseline/restricted enforce label): it currently falls back to read-only.
+  gated?: boolean
 }
 
 // One row of GET /api/users: admin flag plus the user's resolved namespace
@@ -42,6 +45,7 @@ interface GrantInput {
   cluster: string
   namespace: string
   role: GrantRole
+  gated?: boolean
 }
 
 // Same contract as GatewayClustersSettings: the management API lives at the
@@ -159,6 +163,19 @@ function RoleBadge({ role }: { role: GrantRole }) {
   )
 }
 
+// GatedBadge warns that an ops grant cannot land yet: the namespace has no
+// baseline/restricted PodSecurity enforce label, so the gateway falls the
+// grant back to read-only rather than dropping it. Enable protection on the
+// Quotas panel to apply ops.
+function GatedBadge() {
+  return (
+    <span
+      className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+      title="Ops is refused until the namespace enforces PodSecurity baseline; the grant currently falls back to read-only (enable protection on the Quotas panel to apply ops)"
+    >Ops pending</span>
+  )
+}
+
 // One (cluster, namespace, role) grant form for the direct-user section.
 // Validation mirrors the gateway: adopted cluster, DNS-1123 namespace.
 function NamespaceGrantForm({ clusters, busy, submitLabel, ariaPrefix, onSubmit }: {
@@ -258,6 +275,7 @@ function NamespaceGrantRows({ grants, busy, onRevoke, ariaPrefix }: {
           </span>
           <span className="flex shrink-0 items-center gap-2">
             <RoleBadge role={g.role} />
+            {g.gated && <GatedBadge />}
             <button
               type="button"
               disabled={busy}
@@ -620,8 +638,9 @@ function UsersSection({ active, cluster, projects }: { active: boolean; cluster:
                         key={`${g.cluster}/${g.namespace}`}
                         className="inline-flex items-center gap-1 rounded border border-theme-border-subtle bg-theme-surface px-1.5 py-0.5 text-[11px] text-theme-text-secondary"
                       >
-                        {g.cluster}/{g.namespace}
+                        <span data-no-translate>{g.cluster}/{g.namespace}</span>
                         <RoleBadge role={g.role} />
+                        {g.gated && <GatedBadge />}
                       </span>
                     ))}
                   </span>

@@ -62,7 +62,7 @@ function AdvancedProperties({ container, setContainer, resourcesKept, timezoneKe
   )
 }
 
-export function DeploymentFormBody({ form, set, containerIndex, setContainerIndex, idPrefix, kept, workloadKind = 'Deployment' }: {
+export function DeploymentFormBody({ form, set, containerIndex, setContainerIndex, idPrefix, kept, workloadKind = 'Deployment', replicaLock }: {
   form: DeploymentForm
   set: (patch: Partial<DeploymentForm>) => void
   containerIndex: number
@@ -73,6 +73,7 @@ export function DeploymentFormBody({ form, set, containerIndex, setContainerInde
   kept?: DeploymentKept
   /** 编辑目标的 kind：StatefulSet 隐藏升级策略卡片（其 updateStrategy 等不建模、原样保留）。 */
   workloadKind?: 'Deployment' | 'StatefulSet' | 'Rollout'
+  replicaLock?: { value: string; reason: string }
 }) {
   const availableNamespaces = useNamespaces()
   const index = Math.min(containerIndex, form.containers.length - 1)
@@ -101,9 +102,18 @@ export function DeploymentFormBody({ form, set, containerIndex, setContainerInde
             ) : (
               <TextField id={`${idPrefix}-namespace`} label="Namespace" value={form.namespace} onChange={(namespace) => set({ namespace })} placeholder="Choose a namespace" list={`${idPrefix}-namespaces`} />
             )}
-            <TextField id={`${idPrefix}-replicas`} label="Replicas" value={form.replicas} onChange={(replicas) => set({ replicas })} type="number" />
+            <TextField
+              id={`${idPrefix}-replicas`}
+              label="Replicas"
+              value={replicaLock?.value ?? form.replicas}
+              onChange={(replicas) => { if (!replicaLock) set({ replicas }) }}
+              type="number"
+              disabled={Boolean(replicaLock)}
+              describedBy={replicaLock ? `${idPrefix}-replicas-reason` : undefined}
+            />
             <Field label="Type"><div className={`${FIELD} text-theme-text-tertiary`}>{workloadKind === 'StatefulSet' ? 'Stateful (StatefulSet)' : workloadKind === 'Rollout' ? 'Rollout (Argo)' : 'Stateless (Deployment)'}</div></Field>
           </div>
+          {replicaLock && <p id={`${idPrefix}-replicas-reason`} className={KEPT_HINT}>{replicaLock.reason}</p>}
           {!kept && (
             <datalist id={`${idPrefix}-namespaces`}>
               {(availableNamespaces.data ?? []).map((item) => <option key={item.name} value={item.name} />)}

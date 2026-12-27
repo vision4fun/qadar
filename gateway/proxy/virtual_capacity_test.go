@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -266,9 +265,7 @@ func TestVirtualCapacityPassthrough(t *testing.T) {
 	})
 }
 
-// The full proxy chain must force identity encoding and run the correction
-// after visibility filtering: bob sees no nodes (none carry his namespace
-// label) yet the capacity aggregates are still corrected for him.
+// 完整反代链必须强制 identity 编码；租户不取全局汇总，超管仍保留虚拟节点校正。
 func TestVirtualCapacityProxyChain(t *testing.T) {
 	gw, _ := vkGateway(t)
 	_ = gw.sup.repo.SetUserNamespace("bob@example.com", "alpha", "shop", roleReadonly)
@@ -281,33 +278,41 @@ func TestVirtualCapacityProxyChain(t *testing.T) {
 	t.Cleanup(childSrv.Close)
 	u, _ := url.Parse(childSrv.URL)
 	port, _ := strconv.Atoi(u.Port())
-	proxy := gw.proxyFor(&child{name: "alpha", port: port})
+	injectChild(t, gw.sup, "alpha", port)
+	proxy := gw.proxyFor(gw.sup.find("alpha"))
 
-	req := httptest.NewRequest("GET", "/c/alpha/api/vitals", nil)
-	req.Header.Set("X-Forwarded-User", "bob@example.com")
-	req.Header.Set("Accept-Encoding", "gzip, br")
-	rec := httptest.NewRecorder()
-	proxy.ServeHTTP(rec, req)
+	readVitals := func(user string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/c/alpha/api/vitals", nil)
+		req.Header.Set("X-Forwarded-User", user)
+		req.Header.Set("Accept-Encoding", "gzip, br")
+		rec := httptest.NewRecorder()
+		proxy.ServeHTTP(rec, req)
+		if gotEncoding != "identity" {
+			t.Fatalf("vitals must arrive uncompressed, got Accept-Encoding=%q", gotEncoding)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("code = %d body = %s", rec.Code, rec.Body.String())
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
 
-	if gotEncoding != "identity" {
-		t.Fatalf("vitals must arrive uncompressed, got Accept-Encoding=%q", gotEncoding)
-	}
-	if rec.Code != http.StatusOK {
-		t.Fatalf("code = %d body = %s", rec.Code, rec.Body.String())
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
-		t.Fatal(err)
-	}
-	nodes, _ := doc["nodes"].(map[string]any)
+	tenant := readVitals("bob@example.com")
+	nodes, _ := tenant["nodes"].(map[string]any)
 	if nodes["total"] != float64(0) {
-		t.Fatalf("visibility filter did not run first: nodes = %v", nodes)
+		t.Fatalf("tenant fleet is not scoped: nodes = %v", nodes)
 	}
-	cpu, _ := doc["cpu"].(map[string]any)
-	if cpu["capacityMillis"] != float64(8000) || cpu["usagePercent"] != float64(25) {
-		t.Fatalf("virtual capacity not corrected: cpu = %v", cpu)
+	if _, ok := tenant["cpu"]; ok {
+		t.Fatalf("tenant received unscoped CPU: %v", tenant["cpu"])
 	}
-	if !strings.Contains(rec.Body.String(), `"requestPercent":50`) {
-		t.Fatalf("request share not recomputed: %s", rec.Body.String())
+
+	admin := readVitals("root@example.com")
+	cpu, _ := admin["cpu"].(map[string]any)
+	if cpu["capacityMillis"] != float64(8000) || cpu["usagePercent"] != float64(25) || cpu["requestPercent"] != float64(50) {
+		t.Fatalf("admin virtual capacity not corrected: cpu = %v", cpu)
 	}
 }

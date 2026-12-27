@@ -4,7 +4,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { CapacityOverviewResponse } from '@skyhook-io/k8s-ui'
+import type { DashboardResponse } from '@radar-web/api/client'
+import { HomeTop } from '@radar-web/components/home/HomeTop'
+import { TrafficWizard } from '@radar-web/components/traffic/TrafficWizard'
+import { coverageIsLowerBound } from '../radar/web/src/components/capacity/format'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { NodeRenderer } from '../radar/packages/k8s-ui/src/components/resources/renderers/NodeRenderer'
+import type { NodeAllocatedResources } from '../radar/packages/k8s-ui/src/types/core'
 import { gatewayPatches, hideCommunityPatches, brandPatches, type SourcePatch } from './patches'
 
 const radarRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../radar')
@@ -45,6 +54,181 @@ describe('补丁锚点与上游源码对齐', () => {
   })
 })
 
+describe('Terway 实时流量安装指引', () => {
+  it('显示 Terway、ACK 文档和重新检测入口，而不是 Radar 安装向导', () => {
+    const docsUrl = 'https://help.aliyun.com/zh/ack/ack-managed-and-ack-dedicated/user-guide/implement-network-observability-by-using-ack-terway-and-cilium-hubble'
+    const markup = renderToStaticMarkup(createElement(TrafficWizard, {
+      state: 'wizard',
+      setState: vi.fn(),
+      sourcesLoading: false,
+      onRefetch: vi.fn(),
+      sourcesData: {
+        cluster: { platform: 'generic', cni: 'terway', dataplaneV2: false },
+        active: '',
+        detected: [],
+        notDetected: ['hubble'],
+        recommended: { name: 'ack-terway-hubble', reason: 'Install ack-terway-hubble in ACK', docsUrl },
+      },
+    }))
+    expect(markup).toContain('CNI: Terway')
+    expect(markup).toContain(`href="${docsUrl}" target="_blank"`)
+    expect(markup).toContain('View documentation')
+    expect(markup).toContain('installed the ACK app')
+    expect(markup).not.toContain('View install instructions')
+    expect(markup).not.toContain('with Helm')
+  })
+})
+
+describe('已分配节点的容量覆盖', () => {
+  it('区分范围受限与已分配范围内的采集缺失', () => {
+    const scoped = { scope: 'all_authorized_namespaces', status: 'available', impactFields: [] } as const
+    const observed = { ...scoped, impactFields: [] }
+    expect(coverageIsLowerBound(observed)).toBe(true)
+    expect(coverageIsLowerBound({ ...observed, reasonCode: 'assigned_nodes_only' })).toBe(false)
+    expect(coverageIsLowerBound({ ...observed, status: 'partial', reasonCode: 'assigned_nodes_only' })).toBe(true)
+  })
+})
+
+const home = vi.hoisted(() => ({
+  overview: vi.fn(),
+  adminMe: vi.fn(),
+  capabilities: vi.fn(),
+}))
+vi.mock('@radar-web/api/client', async importOriginal => ({
+  ...await importOriginal<typeof import('@radar-web/api/client')>(),
+  useCapacityOverview: home.overview,
+}))
+vi.mock('@radar-web/contexts/CapabilitiesContext', async importOriginal => ({
+  ...await importOriginal<typeof import('@radar-web/contexts/CapabilitiesContext')>(),
+  useCapabilitiesContext: home.capabilities,
+}))
+vi.mock('@radar-web/components/workspace/useWorkspaceNavigate', () => ({ useWorkspaceNavigate: () => vi.fn() }))
+vi.mock('./GatewayClustersSettings', () => ({ useGatewayAdminMe: home.adminMe }))
+
+describe('普通用户首页的已分配节点容量', () => {
+  const dashboard: DashboardResponse = {
+    cluster: { name: 'test-cluster', platform: '', version: '', connected: true },
+    health: { healthy: 3, warning: 0, error: 0, warningEvents: 0 },
+    resourceCounts: { nodes: { total: 2, ready: 2, notReady: 0, cordoned: 0 } } as DashboardResponse['resourceCounts'],
+    problems: [], recentChanges: [], metrics: null, metricsServerAvailable: false,
+    trafficSummary: null, certificateHealth: null, networkPolicyCoverage: null, audit: null, gitopsControllers: null, nodeVersionSkew: null,
+  }
+  const quantities = (resources: Record<string, string>, certainty: 'exact' | 'lower_bound' | 'unknown' = 'exact') => ({
+    resources, certainty, asOf: '2026-12-01T00:00:00Z', sources: [], granularity: 'aggregate' as const,
+  })
+  const allocatable = quantities({ cpu: '16', memory: '64Gi' })
+  const scheduledRequests = quantities({ cpu: '6', memory: '14Gi' })
+  const overview = (clusterScheduling: CapacityOverviewResponse['summary']['clusterScheduling'], nodeCount = 2, reasonCode = 'assigned_nodes_only') => ({
+    coverage: { nodes: { reasonCode } }, summary: { clusterScheduling, nodeCount }, groups: [],
+  })
+  const render = (data = dashboard, capacityEnabled = true) => renderToStaticMarkup(createElement(HomeTop, {
+    data, namespaces: ['team-a'], freshness: null, capacityEnabled, onNavigateToKind: vi.fn(), onNavigateToView: vi.fn(),
+  }))
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    home.capabilities.mockReturnValue({ multiClusterGateway: true })
+    home.adminMe.mockReturnValue({ username: 'viewer@example.com', admin: false })
+    home.overview.mockReturnValue({ data: overview({ allocatable, scheduledRequests }), isError: false, isPending: false })
+  })
+
+  it('不依赖节点池，展示整机请求、供给和两个详情入口', () => {
+    const html = render()
+    expect(html).toContain('Assigned node capacity')
+    expect(html).toContain('All nodes ready')
+    expect(html).toContain('>6</span> <span>CPU cores</span>')
+    expect(html).toContain('>16</span> <span>CPU cores</span>')
+    expect(html).toContain('>14</span> <span>GiB</span>')
+    expect(html).toContain('>64</span> <span>GiB</span>')
+    expect(html).toContain('regardless of the namespace filter.')
+    expect(html).toContain('View assigned nodes')
+    expect(html).toContain('View capacity')
+    expect(html).toContain('Workloads')
+    expect(html).not.toContain('Node pools need a newer Radar')
+    expect(html).not.toContain('No in-use data from metrics-server')
+  })
+
+  it('有归属范围的容量数据时，不依赖身份查询先完成', () => {
+    home.adminMe.mockReturnValue(undefined)
+    expect(render()).toContain('Assigned node capacity')
+  })
+
+  it('采集部分成功时请求量向下取整，未读到的资源不补零', () => {
+    home.overview.mockReturnValue({ data: overview({ allocatable, scheduledRequests: quantities({ cpu: '0.1009' }, 'lower_bound') }) })
+    const html = render()
+    expect(html).toContain('>At least</span> <span>0.1</span> <span>CPU cores</span>')
+    expect(html).toContain('>Unknown</span>')
+    expect(html).not.toContain('>0.101</span>')
+    expect(html).not.toContain('>0</span> <span>GiB</span>')
+  })
+
+  it('采集失败保留可分配量；只有精确观测的空请求才显示零', () => {
+    home.overview.mockReturnValue({ data: overview({ allocatable, scheduledRequests: quantities({}, 'unknown') }) })
+    const unknown = render()
+    expect(unknown.match(/>Unknown<\/span>/g)).toHaveLength(2)
+    expect(unknown).toContain('>16</span> <span>CPU cores</span>')
+    home.overview.mockReturnValue({ data: overview({ allocatable, scheduledRequests: quantities({}) }) })
+    expect(render()).toContain('>0</span> <span>CPU cores</span>')
+  })
+
+  it('区别无归属节点、加载中和加载失败，不复用失效的容量值', () => {
+    home.overview.mockReturnValue({ data: overview(undefined, 0) })
+    const empty = render({ ...dashboard, resourceCounts: { ...dashboard.resourceCounts, nodes: { total: 0, ready: 0, notReady: 0, cordoned: 0 } } })
+    expect(empty).toContain('No assigned nodes.')
+    expect(empty).not.toContain('<table')
+    expect(render()).toContain('Reading assigned node capacity…')
+    home.overview.mockReturnValue({ isPending: true })
+    expect(render()).toContain('Reading assigned node capacity…')
+    home.overview.mockReturnValue({ data: overview({ allocatable, scheduledRequests }), isError: true })
+    expect(render()).toContain('Could not load assigned node capacity.')
+    expect(render()).not.toContain('>16</span> <span>CPU cores</span>')
+  })
+
+  it('不把未确认范围的数据当作已分配节点容量', () => {
+    home.overview.mockReturnValue({ data: overview({ allocatable, scheduledRequests }, 2, 'cluster') })
+    const html = render()
+    expect(html).toContain('Could not load assigned node capacity.')
+    expect(html).not.toContain('>16</span> <span>CPU cores</span>')
+  })
+
+  it('超管保留原节点池；关闭容量功能时不显示新入口', () => {
+    home.adminMe.mockReturnValue({ username: 'root@example.com', admin: true })
+    home.overview.mockReturnValue({ data: overview({ allocatable, scheduledRequests }, 2, 'cluster') })
+    const admin = render({ ...dashboard, nodePools: { pools: [], poolCount: 0, podsAllocatable: 0, unhealthy: 0 } })
+    expect(admin).toContain('All nodes')
+    expect(admin).not.toContain('Assigned node capacity')
+    expect(admin).not.toContain('View assigned nodes')
+    home.adminMe.mockReturnValue({ username: 'viewer@example.com', admin: false })
+    expect(render(dashboard, false)).not.toContain('View capacity')
+    expect(home.overview).toHaveBeenLastCalledWith({ enabled: false })
+  })
+})
+
+describe('已分配节点的加速器请求', () => {
+  const supply = { cpu: '8', memory: '32Gi', 'nvidia.com/gpu': '4' }
+  const node = { metadata: { name: 'worker' }, spec: {}, status: { capacity: supply, allocatable: supply } }
+  const requests = { cpu: '3', memory: '8Gi', 'nvidia.com/gpu': '1' }
+  const response = { node: 'worker', nodeUid: 'uid', generatedAt: '2026-12-07T00:00:00Z', assignedNode: true,
+    podCoverage: { status: 'complete', scope: { type: 'all_namespaces' }, gaps: [] } } as const
+  const render = (allocated: NodeAllocatedResources) => renderToStaticMarkup(createElement(NodeRenderer, { data: node, allocated }))
+
+  it('完整汇总保留真实数量和余量，不补写 Pod 数', () => {
+    const html = render({ ...response, podCoverage: { ...response.podCoverage, gaps: [] }, certainty: 'exact', requests })
+    expect(html).toContain('nvidia.com/gpu: 1 of 4 requested')
+    expect(html).toContain('3 uncommitted')
+    expect(html).toContain('from scheduled Pod requests')
+    expect(html).not.toContain('from Pod requests · 0 Pods')
+  })
+
+  it('部分采集仅标为下界，不画整机比例或计算余量', () => {
+    const html = render({ ...response, podCoverage: { ...response.podCoverage, status: 'partial', gaps: [] }, certainty: 'lower_bound', requests })
+    expect(html).toContain('Scheduled requests are a lower bound, not a whole-node total.')
+    expect(html).not.toContain('nvidia.com/gpu: at least')
+    expect(html).not.toContain('uncommitted')
+    expect(html).not.toContain('up to 3 more')
+  })
+})
+
 describe('hideCommunityPatches 生效后的源码形态', () => {
   const patched = (() => {
     const byFile = new Map<string, string>()
@@ -72,6 +256,14 @@ describe('hideCommunityPatches 生效后的源码形态', () => {
     // Copy as Markdown / Copy Raw JSON 保留
     expect(diag).toContain('Copy as Markdown')
     expect(diag).toContain('Copy Raw JSON')
+  })
+
+  it('权限弹窗保留受限资源列表，但不渲染 How to get access 外链', () => {
+    const dialog = patched.get(path.resolve(radarRoot, 'web/src/components/settings/MyPermissionsDialog.tsx'))!
+    expect(dialog).not.toContain('How to get access')
+    expect(dialog).not.toContain('https://radarhq.io/docs/cloud/rbac')
+    expect(dialog).toContain('Restricted resources')
+    expect(dialog).toContain('forbidden.map')
   })
 })
 

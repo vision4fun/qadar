@@ -80,7 +80,7 @@ func TestAcrPercentEncode(t *testing.T) {
 // --- config API ---------------------------------------------------------------
 
 func TestAcrConfigAPI(t *testing.T) {
-	gw, sup, _ := testGateway(t)
+	gw, sup, _ := testGatewayWithAdmins(t, "alice@example.com")
 	repo := sup.repo.(*memRepo)
 
 	// Unset: the view reports configured=false with no fields.
@@ -180,7 +180,7 @@ func TestAcrConfigAPI(t *testing.T) {
 func sessionRequestWithBody(method, path, body string) *http.Request {
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
 	user := &pkgauth.User{Username: "alice@example.com", Groups: []string{"devs", "ops"}}
-	for _, c := range pkgauth.CreateSessionCookie(user, pkgauth.NewSessionID(), "", "test-secret", time.Hour, false) {
+	for _, c := range pkgauth.CreateSessionCookie(user, newGatewaySessionID(time.Now()), "", "test-secret", time.Hour, false) {
 		r.AddCookie(c)
 	}
 	return r

@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httputil"
 	"net/url"
 	"strconv"
 	"strings"
@@ -28,7 +27,7 @@ func TestProxyInjectsGatewayCapability(t *testing.T) {
 	u, _ := url.Parse(childSrv.URL)
 	port, _ := strconv.Atoi(u.Port())
 
-	g := &gateway{proxies: map[string]*httputil.ReverseProxy{}}
+	g := &gateway{proxies: map[string]childProxy{}}
 	proxy := g.proxyFor(&child{name: "x", port: port})
 
 	req := httptest.NewRequest(http.MethodGet, "/c/x/api/capabilities", nil)
@@ -71,7 +70,7 @@ func TestProxyLeavesOtherPathsAlone(t *testing.T) {
 	u, _ := url.Parse(childSrv.URL)
 	port, _ := strconv.Atoi(u.Port())
 
-	g := &gateway{proxies: map[string]*httputil.ReverseProxy{}}
+	g := &gateway{proxies: map[string]childProxy{}}
 	proxy := g.proxyFor(&child{name: "x", port: port})
 
 	req := httptest.NewRequest(http.MethodGet, "/c/x/api/cluster-info", nil)

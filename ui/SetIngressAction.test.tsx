@@ -9,17 +9,28 @@ vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
 
 // The shared review dialog and the list queries are upstream wiring: stub them
 // and capture what the guided flow hands over.
-const state = vi.hoisted(() => ({ services: [] as any[], ingresses: [] as any[], deployments: [] as any[] }))
+const state = vi.hoisted(() => ({
+  services: [] as any[] | undefined, ingresses: [] as any[] | undefined, deployments: [] as any[],
+  classes: [] as { metadata: { name: string }; spec: { controller: string } }[] | undefined,
+  classReadError: false,
+  classFetching: false,
+  classCoverage: 'complete' as 'complete' | 'partial',
+}))
 const editor: { props: any } = { props: null }
 vi.mock('@radar-web/api/client', () => ({
-  useResources: (kind: string) => ({
+  useResources: (kind: string) => kind === 'ingressclasses' ? {
+    data: state.classes,
+    isError: state.classReadError,
+    isFetching: state.classFetching,
+    coverage: { status: state.classCoverage },
+  } : {
     data: kind === 'services' ? state.services
       : kind === 'ingresses' ? state.ingresses
         : kind === 'deployments' ? state.deployments
-          : kind === 'ingressclasses' ? [{ metadata: { name: 'nginx' } }, { metadata: { name: 'alb' } }]
-            : [{ metadata: { name: 'app-tls' } }],
+          : [{ metadata: { name: 'app-tls' } }],
+    isLoading: (kind === 'services' && state.services === undefined) || (kind === 'ingresses' && state.ingresses === undefined),
     isError: false,
-  }),
+  },
 }))
 vi.mock('@radar-web/context/ConnectionContext', () => ({
   useConnection: () => ({ connection: { context: 'demo' } }),
@@ -40,9 +51,16 @@ const workload = {
     },
   },
 }
+const albClass = (name: string) => ({ metadata: { name }, spec: { controller: 'ingress.k8s.alibabacloud/alb' } })
+const nginxClass = (name: string) => ({ metadata: { name }, spec: { controller: 'k8s.io/ingress-nginx' } })
 const workloadService = {
   metadata: { name: 'nginx-svc', namespace: 'prod' },
   spec: { selector: { app: 'nginx' }, ports: [{ name: 'http', port: 80, targetPort: 80, protocol: 'TCP' }] },
+}
+
+const alternateService = {
+  metadata: { name: 'alternate-svc', namespace: 'prod' },
+  spec: { selector: { app: 'alternate' }, ports: [{ name: 'http-alt', port: 8080 }, { name: 'https-alt', port: 8443 }] },
 }
 
 let container: HTMLDivElement
@@ -54,6 +72,10 @@ beforeEach(() => {
   state.services = [workloadService]
   state.ingresses = []
   state.deployments = []
+  state.classes = [nginxClass('nginx'), albClass('alb')]
+  state.classReadError = false
+  state.classFetching = false
+  state.classCoverage = 'complete'
   opened = []
   container = document.createElement('div')
   document.body.appendChild(container)
@@ -91,6 +113,20 @@ function input(id: string): HTMLInputElement {
   const el = document.getElementById(id)
   if (!el) throw new Error(`input not found: ${id}`)
   return el as HTMLInputElement
+}
+
+function classSelect(): HTMLSelectElement {
+  const el = document.getElementById('gw-set-ingress-class')
+  if (!(el instanceof HTMLSelectElement)) throw new Error('Ingress Class select not found')
+  return el
+}
+
+async function pickClass(name: string) {
+  const el = classSelect()
+  await act(async () => {
+    el.value = name
+    el.dispatchEvent(new Event('change', { bubbles: true }))
+  })
 }
 
 async function type(id: string, value: string) {
@@ -162,10 +198,13 @@ describe('SetIngressAction', () => {
     expect((ariaControl('Backend service 1-1') as HTMLSelectElement).value).toBe('nginx-svc')
   })
 
-  it('pre-fills the backend from the workload Service and creates in strict mode', async () => {
+  it('pre-fills the backend and the only ALB class by its real name and creates in strict mode', async () => {
+    state.classes = [nginxClass('alb'), albClass('public-gateway')]
     await openDialog()
     expect(input('gw-set-ingress-name').value).toBe('nginx-ingress')
-    expect(input('gw-set-ingress-class').value).toBe('alb')
+    expect(classSelect().value).toBe('public-gateway')
+    expect([...classSelect().options].map((option) => option.value)).toEqual(['', 'public-gateway'])
+    expect(document.getElementById('gw-alb-annotation-search')).toBeTruthy()
     expect((ariaControl('Backend service 1-1') as HTMLSelectElement).value).toBe('nginx-svc')
     expect((ariaControl('Backend port 1-1') as HTMLInputElement).value).toBe('80')
     expect((ariaControl('Rule path 1-1') as HTMLInputElement).value).toBe('/')
@@ -176,17 +215,73 @@ describe('SetIngressAction', () => {
     expect(manifest.apiVersion).toBe('networking.k8s.io/v1')
     expect(manifest.kind).toBe('Ingress')
     expect(manifest.metadata).toEqual({ name: 'nginx-ingress', namespace: 'prod' })
-    expect(manifest.spec.ingressClassName).toBe('alb')
+    expect(manifest.spec.ingressClassName).toBe('public-gateway')
     expect(manifest.spec.rules).toEqual([{
       http: { paths: [{ path: '/', pathType: 'Prefix', backend: { service: { name: 'nginx-svc', port: { number: 80 } } } }] },
     }])
     expect(manifest.spec.tls).toBeUndefined()
   })
 
-  it('gateway presets drive the Ingress Class and rules carry host, pathType and named ports', async () => {
+  it('shows editable backend labels and uses the chosen Service and port in the manifest', async () => {
+    state.services = [alternateService, workloadService]
     await openDialog()
-    await click('ALB Ingress')
-    expect(input('gw-set-ingress-class').value).toBe('alb')
+    const service = ariaControl('Backend service 1-1') as HTMLSelectElement
+    const port = ariaControl('Backend port 1-1') as HTMLInputElement
+    expect(service.labels?.[0].firstElementChild?.textContent).toBe('Backend Service')
+    expect(port.labels?.[0].firstElementChild?.textContent).toBe('Backend port')
+    expect(service.value).toBe('nginx-svc')
+    expect(port.value).toBe('80')
+    expect(document.body.textContent).toContain('The default backend comes from this workload and can be changed.')
+    await setAria('Backend service 1-1', 'alternate-svc')
+    expect(port.value).toBe('8080')
+    expect([...port.list!.options].map((option) => option.value)).toEqual(['8080', 'http-alt', '8443', 'https-alt'])
+    await setAria('Backend port 1-1', 'https-alt')
+    await addAnnotation('alb.ingress.kubernetes.io/rule-direction.{svcName}')
+    expect(ariaControl('Annotation service 1').value).toBe('alternate-svc')
+    await click('Review manifest')
+    expect(yaml.parse(editor.props.initialYaml).spec.rules[0].http.paths[0].backend.service).toEqual({
+      name: 'alternate-svc', port: { name: 'https-alt' },
+    })
+  })
+
+  it('allows manual selection when no Service matches the workload', async () => {
+    state.services = [alternateService]
+    await openDialog()
+    expect(ariaControl('Backend service 1-1').value).toBe('')
+    expect(ariaControl('Backend port 1-1').value).toBe('')
+    expect(button('Review manifest')).toBeUndefined()
+    await setAria('Backend service 1-1', 'alternate-svc')
+    expect(ariaControl('Backend port 1-1').value).toBe('8080')
+    expect(button('Review manifest')).toBeTruthy()
+  })
+
+  it('waits for the initial backend inventory before prefilling and keeps the draft on refresh', async () => {
+    state.services = undefined
+    state.ingresses = undefined
+    await openDialog()
+    expect(document.body.textContent).toContain('Loading Services and Ingresses…')
+    state.services = [workloadService, alternateService]
+    state.ingresses = []
+    await render()
+    expect(ariaControl('Backend service 1-1').value).toBe('nginx-svc')
+    await setAria('Backend service 1-1', 'alternate-svc')
+    await setAria('Backend port 1-1', '8443')
+    state.ingresses = [{ spec: { rules: [{ http: { paths: [{ backend: { service: { name: 'nginx-svc' } } }] } }] } }]
+    await render()
+    expect(ariaControl('Backend service 1-1').value).toBe('alternate-svc')
+    expect(ariaControl('Backend port 1-1').value).toBe('8443')
+    await click('Review manifest')
+    expect(editor.props.initialMode).toBe('create')
+  })
+
+  it('requires a choice among multiple ALB classes and carries host, pathType and named ports', async () => {
+    state.classes = [albClass('public-gateway'), nginxClass('alb'), albClass('internal-gateway')]
+    await openDialog()
+    expect(classSelect().value).toBe('')
+    expect([...classSelect().options].map((option) => option.value)).toEqual(['', 'internal-gateway', 'public-gateway'])
+    expect(button('Review manifest')).toBeUndefined()
+    expect(document.getElementById('gw-set-ingress-class-status')?.textContent).toBe('Select an ALB IngressClass.')
+    await pickClass('internal-gateway')
     await click('Add rule')
     await type('gw-set-ingress-host-2', 'api.example.com')
     await setAria('Backend service 2-1', 'nginx-svc')
@@ -194,7 +289,7 @@ describe('SetIngressAction', () => {
     await setAria('Backend port 2-1', 'http')
     await click('Review manifest')
     const manifest = yaml.parse(editor.props.initialYaml)
-    expect(manifest.spec.ingressClassName).toBe('alb')
+    expect(manifest.spec.ingressClassName).toBe('internal-gateway')
     expect(manifest.spec.rules[1]).toEqual({
       host: 'api.example.com',
       http: { paths: [{ path: '/', pathType: 'Exact', backend: { service: { name: 'nginx-svc', port: { name: 'http' } } } }] },
@@ -332,27 +427,52 @@ describe('SetIngressAction', () => {
     ])
   })
 
-  it('marks APIG Ingress as TODO, hides Nginx and rejects both classes when typed', async () => {
+  it('shows the installation hint and blocks review when no ALB IngressClass exists', async () => {
+    state.classes = [nginxClass('alb')]
     await openDialog()
     expect(button('Nginx Ingress')).toBeUndefined()
-    const apig = button('APIG Ingress (TODO)')
-    expect(apig?.disabled).toBe(true)
-    await type('gw-set-ingress-class', 'nginx')
+    expect(button('APIG Ingress (TODO)')?.disabled).toBe(true)
+    expect(classSelect().disabled).toBe(true)
+    expect(classSelect().value).toBe('')
     expect(button('Review manifest')).toBeUndefined()
-    expect(document.body.textContent).toContain('Nginx Ingress is not supported.')
-    await type('gw-set-ingress-class', 'apig')
-    expect(button('Review manifest')).toBeUndefined()
-    expect(document.body.textContent).toContain('APIG Ingress is not supported yet (TODO).')
-    await type('gw-set-ingress-class', 'alb')
-    expect(button('Review manifest')).toBeTruthy()
+    expect(document.body.textContent).toContain('install the ALB Ingress Controller in ACK')
   })
 
-  it('gates review on class, path, backend and TLS completeness', async () => {
+  it('waits for class discovery and preserves draft fields when the only class arrives', async () => {
+    state.classes = undefined
+    state.classFetching = true
     await openDialog()
-    await type('gw-set-ingress-class', '')
+    expect(document.body.textContent).toContain('Loading IngressClass resources')
+    expect(document.body.textContent).not.toContain('install the ALB Ingress Controller')
     expect(button('Review manifest')).toBeUndefined()
-    expect(document.body.textContent).toContain('Enter the Ingress Class.')
-    await type('gw-set-ingress-class', 'alb')
+    await type('gw-set-ingress-name', 'app-route')
+    state.classes = [albClass('edge-gateway')]
+    state.classFetching = false
+    await render()
+    expect(classSelect().value).toBe('edge-gateway')
+    await click('Review manifest')
+    expect(yaml.parse(editor.props.initialYaml)).toMatchObject({
+      metadata: { name: 'app-route' }, spec: { ingressClassName: 'edge-gateway' },
+    })
+  })
+
+  it('reports read errors or incomplete coverage without claiming the controller is missing', async () => {
+    state.classes = []
+    state.classReadError = true
+    await openDialog()
+    expect(document.body.textContent).toContain('Could not read IngressClass resources from this cluster.')
+    expect(document.body.textContent).not.toContain('install the ALB Ingress Controller')
+    expect(button('Review manifest')).toBeUndefined()
+    state.classReadError = false
+    state.classCoverage = 'partial'
+    await render()
+    expect(document.body.textContent).toContain('Could not read IngressClass resources from this cluster.')
+    expect(document.body.textContent).not.toContain('install the ALB Ingress Controller')
+    expect(button('Review manifest')).toBeUndefined()
+  })
+
+  it('gates review on path, backend and TLS completeness', async () => {
+    await openDialog()
     await setAria('Rule path 1-1', 'bad')
     expect(document.body.textContent).toContain('path must start with')
     await setAria('Rule path 1-1', '/')
@@ -370,17 +490,18 @@ describe('SetIngressAction', () => {
   })
 
   it('pre-fills an existing Ingress routing to the workload Service and updates via apply', async () => {
+    state.classes = [albClass('alb'), albClass('internal-gateway')]
     state.ingresses = [{
       metadata: { name: 'nginx-ing', namespace: 'prod' },
       spec: {
-        ingressClassName: 'alb',
+        ingressClassName: 'internal-gateway',
         rules: [{ host: 'app.example.com', http: { paths: [{ path: '/', pathType: 'Prefix', backend: { service: { name: 'nginx-svc', port: { number: 80 } } } }] } }],
         tls: [{ hosts: ['app.example.com'], secretName: 'app-tls' }],
       },
     }]
     await openDialog()
     expect(input('gw-set-ingress-name').value).toBe('nginx-ing')
-    expect(input('gw-set-ingress-class').value).toBe('alb')
+    expect(classSelect().value).toBe('internal-gateway')
     expect(input('gw-set-ingress-host-1').value).toBe('app.example.com')
     expect((control('Enable TLS (HTTPS)') as HTMLInputElement).checked).toBe(true)
     expect(input('gw-set-ingress-secret-1').value).toBe('app-tls')
@@ -388,7 +509,7 @@ describe('SetIngressAction', () => {
     expect(editor.props.initialMode).toBe('apply')
     expect(editor.props.lockMode).toBe(false)
     const manifest = yaml.parse(editor.props.initialYaml)
-    expect(manifest.spec.ingressClassName).toBe('alb')
+    expect(manifest.spec.ingressClassName).toBe('internal-gateway')
     expect(manifest.spec.tls).toEqual([{ hosts: ['app.example.com'], secretName: 'app-tls' }])
   })
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -41,31 +42,48 @@ func kubeClientFor(rec ClusterRecord) (kubernetes.Interface, error) {
 }
 
 // syncClusterRBAC reconciles one cluster's gateway-managed RBAC: the super
-// admin ClusterRoleBinding, the per-namespace grant RoleBindings and the
-// cluster-scoped nodes-read binding behind label-gated node visibility
-// (nodes_rbac.go). Any part failing marks the cluster pending for the watch
+// admin ClusterRoleBinding and the per-namespace grant RoleBindings.
+// Any part failing marks the cluster pending for the watch
 // loop's fast retry; the periodic reconcile converges regardless of process
 // restarts.
 func (s *supervisor) syncClusterRBAC(rec ClusterRecord) {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if rec.Removing {
+		return
+	}
+	// The caller's snapshot may predate a removal or credential replacement.
+	recs, err := s.repo.ListClusters()
+	if err != nil {
+		s.setAdminSyncPending(rec.Name, true)
+		return
+	}
+	for _, current := range recs {
+		if current.Name == rec.Name && current.TimelineID == rec.TimelineID {
+			s.syncClusterRBACLocked(current)
+			return
+		}
+	}
+}
+
+func (s *supervisor) syncClusterRBACLocked(rec ClusterRecord) {
+	if rec.Removing {
+		return
+	}
 	adminErr := s.syncAdminBinding(rec)
 	grantErr := s.syncGrantBindings(rec)
-	nodeErr := s.syncNodeReaderBinding(rec)
 	if adminErr != nil {
 		log.Printf("[multicluster] admin RBAC sync for %s: %v (will retry)", rec.Name, adminErr)
 	}
-	if grantErr != nil {
+	if grantErr != nil && grantErr != errOpsPSAPending {
 		log.Printf("[multicluster] grant RBAC sync for %s: %v (will retry)", rec.Name, grantErr)
 	}
-	if nodeErr != nil {
-		log.Printf("[multicluster] node-reader RBAC sync for %s: %v (will retry)", rec.Name, nodeErr)
-	}
-	s.setAdminSyncPending(rec.Name, adminErr != nil || grantErr != nil || nodeErr != nil)
+	s.setAdminSyncPending(rec.Name, adminErr != nil || grantErr != nil)
 }
 
 // syncAdminBinding reconciles the admin binding against the registered
 // admins. Best-effort by design: adoption must not fail because a cluster
-// is briefly unreachable. Before the first admin bootstraps there is
-// nothing to grant.
+// is briefly unreachable. An empty roster has no admins to grant.
 func (s *supervisor) syncAdminBinding(rec ClusterRecord) error {
 	admins, err := s.repo.ListAdmins()
 	if err != nil {
@@ -91,46 +109,46 @@ func (s *supervisor) syncAllClusterRBAC() {
 	}
 }
 
-// cleanupClusterRBAC removes the admin binding and every owned namespace
-// binding from a cluster being unmanaged — only what this gateway owns.
-// Best-effort: an unreachable cluster must not block removal; the bindings
-// only ever grant access through this gateway's children, which are gone
-// once the cluster is removed.
-func (s *supervisor) cleanupClusterRBAC(rec ClusterRecord) {
-	s.cleanupAdminBinding(rec)
-	s.cleanupGrantBindings(rec)
-	s.cleanupNodeReaderRBAC(rec)
-}
+const removalRBACTimeout = 5 * time.Second
 
-func (s *supervisor) cleanupAdminBinding(rec ClusterRecord) {
-	admins, err := s.repo.ListAdmins()
-	if err != nil || len(admins) == 0 {
-		return // nothing was ever granted
-	}
+// cleanupClusterRBAC 仅清理 Radar 自有对象，所有远端操作共用一个超时预算。
+func (s *supervisor) cleanupClusterRBAC(ctx context.Context, rec ClusterRecord) error {
 	client, err := s.kubeClient(rec)
 	if err != nil {
-		log.Printf("[multicluster] admin RBAC cleanup for %s: %v", rec.Name, err)
-		return
+		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+	var result error
+	for _, cleanup := range []func(context.Context, kubernetes.Interface, string) error{
+		cleanupAdminBinding, cleanupGrantBindings, cleanupNodeReaderRBAC, cleanupIngressClassReaderRBAC,
+	} {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(result, err)
+		}
+		result = errors.Join(result, cleanup(ctx, client, rec.Name))
+	}
+	return result
+}
+
+func cleanupAdminBinding(ctx context.Context, client kubernetes.Interface, name string) error {
 	bindings := client.RbacV1().ClusterRoleBindings()
 	existing, err := bindings.Get(ctx, adminBindingName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return
+		return nil
 	}
 	if err != nil {
-		log.Printf("[multicluster] admin RBAC cleanup for %s: %v", rec.Name, err)
-		return
+		return fmt.Errorf("read admin binding: %w", err)
 	}
 	if !ownedAdminBinding(existing) {
-		log.Printf("[multicluster] cluster %s: clusterrolebinding %s is not managed by radar-multicluster; leaving it untouched", rec.Name, adminBindingName)
-		return
+		log.Printf("[multicluster] cluster %s: clusterrolebinding %s is not managed by radar-multicluster; leaving it untouched", name, adminBindingName)
+		return nil
 	}
-	err = bindings.Delete(ctx, adminBindingName, metav1.DeleteOptions{})
+	err = bindings.Delete(ctx, adminBindingName, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &existing.UID, ResourceVersion: &existing.ResourceVersion},
+	})
 	if err != nil && !apierrors.IsNotFound(err) {
-		log.Printf("[multicluster] admin RBAC cleanup for %s: %v", rec.Name, err)
+		return fmt.Errorf("delete admin binding: %w", err)
 	}
+	return nil
 }
 
 // applyAdminBinding creates or updates the fixed-name binding so its subjects

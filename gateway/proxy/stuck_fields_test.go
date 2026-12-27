@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/skyhook-io/radar/pkg/k8score"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -42,6 +44,102 @@ func deploymentObj(rv string, withVolumes bool) *unstructured.Unstructured {
 		"metadata": map[string]any{"name": "nginx", "namespace": "default", "resourceVersion": rv},
 		"spec":     map[string]any{"template": map[string]any{"spec": spec}},
 	}}
+}
+
+func TestCronHPAReplicaOwnershipRelease(t *testing.T) {
+	gvr, _ := workloadGVR("apps", "Deployment")
+	for _, tc := range []struct {
+		name, warning string
+		patches       int
+	}{
+		{name: "last CronHPA", patches: 2},
+		{name: "another CronHPA targets the workload", warning: cronCleanupShared},
+		{name: "replacement workload", warning: cronCleanupUnverified},
+		{name: "listing denied", warning: cronCleanupUnverified},
+		{name: "patch denied", warning: cronCleanupUnverified, patches: 1},
+		{name: "revoked before live patch", warning: cronCleanupUnverified, patches: 1},
+		{name: "resource version changed", warning: cronCleanupChanged, patches: 2},
+		{name: "dry run changed the spec", warning: cronCleanupChanged, patches: 1},
+		{name: "pending finalizer", warning: cronCleanupPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := deploymentObj("17", false)
+			target.SetUID("workload-uid")
+			if tc.name == "replacement workload" {
+				target.SetUID("new-workload-uid")
+			}
+			_ = unstructured.SetNestedField(target.Object, int64(0), "spec", "replicas")
+			entry := func(manager, subresource string, fields map[string]any) map[string]any {
+				return map[string]any{"manager": manager, "subresource": subresource, "operation": "Update", "apiVersion": "apps/v1", "fieldsType": "FieldsV1", "fieldsV1": fields}
+			}
+			fields := []any{
+				entry("another-manager", "scale", map[string]any{"f:spec": map[string]any{"f:replicas": map[string]any{}}}),
+				entry(cronHPAFieldManager, "", map[string]any{"f:spec": map[string]any{"f:replicas": map[string]any{}}}),
+				entry(cronHPAFieldManager, "scale", map[string]any{"f:spec": map[string]any{"f:replicas": map[string]any{}}}),
+				entry(cronHPAFieldManager, "scale", map[string]any{"f:spec": map[string]any{"f:replicas": map[string]any{}, "f:other": map[string]any{}}}),
+			}
+			_ = unstructured.SetNestedSlice(target.Object, fields, "metadata", "managedFields")
+			remaining := append(fields[:2:2], entry(cronHPAFieldManager, "scale", map[string]any{"f:spec": map[string]any{"f:other": map[string]any{}}}))
+			cron := &unstructured.Unstructured{Object: map[string]any{
+				"kind": "CronHorizontalPodAutoscaler", "apiVersion": cronHPAGVR.GroupVersion().String(),
+				"metadata": map[string]any{"namespace": "default", "name": "old", "uid": "cron-uid"},
+				"spec":     map[string]any{"scaleTargetRef": map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "name": "nginx"}},
+			}}
+			objects := []runtime.Object{target}
+			if tc.name == "another CronHPA targets the workload" {
+				cron.SetName("another")
+				objects = append(objects, cron)
+			}
+			if tc.name == "pending finalizer" {
+				now := metav1.Now()
+				cron.SetDeletionTimestamp(&now)
+				objects = append(objects, cron)
+			}
+			client := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+				cronHPAGVR: "CronHorizontalPodAutoscalerList",
+			}, objects...)
+			denied := func(gvr schema.GroupVersionResource) error {
+				return apierrors.NewForbidden(gvr.GroupResource(), "nginx", io.ErrUnexpectedEOF)
+			}
+			if tc.name == "listing denied" {
+				client.PrependReactor("list", cronHPAGVR.Resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, denied(cronHPAGVR)
+				})
+			}
+			patches := 0
+			client.PrependReactor("patch", "deployments", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				patches++
+				p := a.(k8stesting.PatchActionImpl)
+				if (len(p.GetPatchOptions().DryRun) > 0) != (patches == 1) || p.GetSubresource() != "" || p.GetPatchType() != types.JSONPatchType {
+					t.Fatalf("unexpected patch options: %+v", p)
+				}
+				const want = `[{"op":"test","path":"/metadata/uid","value":"workload-uid"},{"op":"test","path":"/metadata/resourceVersion","value":"17"},{"op":"remove","path":"/metadata/managedFields/3/fieldsV1/f:spec/f:replicas"},{"op":"remove","path":"/metadata/managedFields/2"}]`
+				if string(p.GetPatch()) != want {
+					t.Fatalf("patch = %s", p.GetPatch())
+				}
+				if tc.name == "patch denied" {
+					return true, nil, denied(gvr)
+				}
+				if tc.name == "resource version changed" && patches == 2 {
+					return true, nil, apierrors.NewConflict(gvr.GroupResource(), "nginx", io.ErrUnexpectedEOF)
+				}
+				updated := target.DeepCopy()
+				_ = unstructured.SetNestedSlice(updated.Object, remaining, "metadata", "managedFields")
+				if tc.name == "dry run changed the spec" {
+					_ = unstructured.SetNestedField(updated.Object, int64(1), "spec", "replicas")
+				}
+				return true, updated, nil
+			})
+			plan := &cronCleanup{
+				namespace: "default", name: "old", targetName: "nginx", targetKind: "Deployment", targetGVR: gvr,
+				targetUID: "workload-uid", cronUID: "cron-uid", client: client,
+			}
+			got := plan.release(t.Context(), func() bool { return tc.name != "revoked before live patch" || patches == 0 })
+			if got != tc.warning || patches != tc.patches {
+				t.Fatalf("warning = %q, patches = %d; want %q, %d", got, patches, tc.warning, tc.patches)
+			}
+		})
+	}
 }
 
 func deploymentSpecPath() []string { return k8score.WorkloadPodSpecPath("apps", "Deployment") }
@@ -252,6 +350,7 @@ func stuckGateway(t *testing.T, stub *stuckChildStub, seed *unstructured.Unstruc
 	t.Helper()
 	cfg := testConfig(t)
 	repo := newMemRepo()
+	_ = repo.AddAdmin("alice@example.com")
 	_ = repo.AddCluster(ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig})
 	sup := newSupervisor(cfg, repo)
 	fakeKube(sup)

@@ -124,6 +124,55 @@ describe('l10n language toggle', () => {
     expect(document.getElementById('revoke')?.getAttribute('aria-label')).toBe('撤销用户命名空间授权 alpha/logs')
   })
 
+  it('translates the user’s pending ops notice without changing namespace names', () => {
+    const dictSrc = fs.readFileSync(path.resolve(here, '../l10n/zh-cn.dict.js'), 'utf8')
+    ;(window as unknown as { eval: (s: string) => void }).eval(dictSrc)
+    document.body.innerHTML = '<div role="status"><div>Ops pending</div>' +
+      '<div>These grants are limited to read-only. Ask a cluster administrator to enable PodSecurity baseline or restricted enforcement.</div>' +
+      '<div><span>Affected namespaces:</span><code data-no-translate>ops</code></div></div>'
+    bootRuntime()
+    const notice = document.querySelector('[role="status"]')
+    expect(notice?.textContent).toContain('运维待生效')
+    expect(notice?.textContent).toContain('受影响的命名空间：')
+    expect(notice?.textContent).toContain('这些授权目前按只读处理。请联系集群管理员启用 PodSecurity baseline 或 restricted 防护。')
+    expect(notice?.querySelector('code')?.textContent).toBe('ops')
+  })
+
+  it('preserves millicores in separate CPU text nodes but translates explicit durations', () => {
+    const dictSrc = fs.readFileSync(path.resolve(here, '../l10n/zh-cn.dict.js'), 'utf8')
+    ;(window as unknown as { eval: (s: string) => void }).eval(dictSrc)
+    document.body.innerHTML =
+      '<main><span id="cpu-used">166m<!-- --> / <!-- -->3900m</span>' +
+      '<span id="cpu-requested"><span>≥</span> 1825m</span>' +
+      '<span id="age">5m ago</span><span id="window">last 5m</span>' +
+      '<span id="compound-age">3h 20m ago</span></main>'
+    bootRuntime()
+    expect(document.getElementById('cpu-used')?.textContent).toBe('166m / 3900m')
+    expect(document.getElementById('cpu-requested')?.textContent).toBe('≥ 1825m')
+    expect(document.getElementById('age')?.textContent).toBe('5 分钟前')
+    expect(document.getElementById('window')?.textContent).toBe('最近 5 分钟')
+    expect(document.getElementById('compound-age')?.textContent).toBe('3 小时 20 分钟前')
+  })
+
+  it('translates the assigned-node summary and its scope with the real dictionary', () => {
+    const dictSrc = fs.readFileSync(path.resolve(here, '../l10n/zh-cn.dict.js'), 'utf8')
+    ;(window as unknown as { eval: (s: string) => void }).eval(dictSrc)
+    const labels = [
+      ['Assigned node capacity', '已分配节点容量'],
+      ['All nodes ready', '全部节点就绪'],
+      ['CPU cores', '核'],
+      ['At least', '至少'],
+      ['Unknown', '未知'],
+      ['No assigned nodes.', '暂无已分配节点。'],
+      ['View assigned nodes', '查看已分配节点'],
+      ['View capacity', '查看容量'],
+      ['Whole-node totals include system and other namespace workloads, regardless of the namespace filter.', '按已分配节点整机统计，含系统及其他命名空间负载，不受命名空间筛选影响。'],
+    ]
+    document.body.innerHTML = `<main>${labels.map(([english]) => `<span>${english}</span>`).join('')}</main>`
+    bootRuntime()
+    expect(Array.from(document.querySelectorAll('main > span'), node => node.textContent)).toEqual(labels.map(([, chinese]) => chinese))
+  })
+
   it('translates the scale dialog copy with the real dictionary', async () => {
     // 加载真实词典：快速扩缩容弹窗标题/效果句/服务端预览摘要/HPA 托管阻断整句
     // （'. ' 复合分段）与禁用原因 aria（$T 递归）。
@@ -135,6 +184,8 @@ describe('l10n language toggle', () => {
       '<p id="preview">Scale Deployment prod/coffee from 5 to 6 replicas</p>' +
       '<p id="noop">Deployment prod/coffee is already at 1 replica (no-op)</p>' +
       '<p id="blocked">Manual scaling is disabled because replicas are controlled by HorizontalPodAutoscaler prod/coffee. Manage scaling there instead.</p>' +
+      '<p id="ack-blocked">Manual scaling is disabled because replicas are controlled by CronHorizontalPodAutoscaler prod/coffee-cron, AdvancedHorizontalPodAutoscaler prod/coffee-ahpa. Manage scaling there instead.</p>' +
+      '<p id="ack-checking">Checking autoscaling controllers…</p>' +
       '<p id="needs">Not enabled for Radar on this cluster: needs workloadWrites.deployments.</p>' +
       '<p id="hint">Choose a different replica count</p>' +
       '<span id="other">Scale on Overview</span>' +
@@ -152,10 +203,12 @@ describe('l10n language toggle', () => {
     expect(document.getElementById('preview')?.textContent).toBe('将 Deployment prod/coffee 的副本数从 5 调整为 6')
     expect(document.getElementById('noop')?.textContent).toBe('Deployment prod/coffee 已处于 1 副本（无操作）')
     expect(document.getElementById('blocked')?.textContent).toBe('副本数由 HorizontalPodAutoscaler prod/coffee 托管，手动扩缩容已禁用。请到该对象上管理扩缩容。')
+    expect(document.getElementById('ack-blocked')?.textContent).toBe('副本数由 CronHorizontalPodAutoscaler prod/coffee-cron, AdvancedHorizontalPodAutoscaler prod/coffee-ahpa 托管，手动扩缩容已禁用。请到该对象上管理扩缩容。')
+    expect(document.getElementById('ack-checking')?.textContent).toBe('正在检查弹性伸缩控制器…')
     expect(document.getElementById('needs')?.textContent).toBe('该集群的 Radar 未启用此操作：需要 workloadWrites.deployments。')
     expect(document.getElementById('hint')?.textContent).toBe('请选择不同的副本数')
-    // 标题模式限 DNS 子域名形态，不误吞其他按钮文案。
-    expect(document.getElementById('other')?.textContent).toBe('Scale on Overview')
+    // 标题模式不误吞按钮文案；按钮走专用词条。
+    expect(document.getElementById('other')?.textContent).toBe('在概览页扩缩容')
     expect(document.getElementById('exposure')?.textContent).toBe('未检测到服务路径')
     expect(document.getElementById('empty')?.textContent).toBe('尚无任何 Service 或入口资源指向该工作负载。')
     expect(document.getElementById('path')?.textContent).toBe('检测到 2 个入口资源。请到拓扑视图查看服务路径。')

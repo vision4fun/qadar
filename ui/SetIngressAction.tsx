@@ -25,11 +25,11 @@ import { ALB_ANNOTATIONS, ALB_GROUPS, albDef, albMap, albRowIssue, albRowKey, sp
 import type { AlbAnnotationDef, AlbRow } from './albAnnotations'
 
 const MINI = 'w-full rounded-md border border-theme-border bg-theme-base px-2 py-1 text-xs text-theme-text-primary'
-// Nginx Ingress 方案不允许使用；APIG Ingress 标记 TODO 禁止选择，后续完善。
-const GATEWAYS = [
-  { label: 'ALB Ingress', className: 'alb', todo: false },
-  { label: 'APIG Ingress', className: 'apig', todo: true },
-] as const
+const ALB_CONTROLLER = 'ingress.k8s.alibabacloud/alb'
+interface IngressClassResource {
+  metadata: { name: string }
+  spec: { controller: string }
+}
 const PATH_TYPES = ['Prefix', 'Exact', 'ImplementationSpecific'] as const
 type PathType = typeof PATH_TYPES[number]
 
@@ -59,10 +59,6 @@ function formIssue(form: IngressForm): string | undefined {
   if (!name) return 'Enter a name for the Ingress.'
   const nameCheck = validateRFC1123Subdomain(name)
   if (!nameCheck.valid) return nameCheck.error
-  if (!form.ingressClassName.trim()) return 'Enter the Ingress Class.'
-  // 手输 class 也拦住被禁用的方案，与网关类型按钮保持一致。
-  if (form.ingressClassName.trim() === 'nginx') return 'Nginx Ingress is not supported.'
-  if (form.ingressClassName.trim() === 'apig') return 'APIG Ingress is not supported yet (TODO).'
   if (form.rules.length === 0) return 'Add at least one rule.'
   for (let r = 0; r < form.rules.length; r++) {
     const rule = form.rules[r]
@@ -164,6 +160,7 @@ export function SetIngressAction({ data, namespace, name, onOpenResource }: {
   const eligible = Boolean(podTemplate(target)) && !data?.metadata?.deletionTimestamp && !target?.metadata?.deletionTimestamp
   const services = useResources<any>('services', namespace, undefined, { enabled: eligible })
   const ingresses = useResources<any>('ingresses', namespace, 'networking.k8s.io', { enabled: eligible })
+  const loadingRoutes = services.isLoading || ingresses.isLoading
   const service = eligible ? matchWorkloadService(services.data ?? [], podLabels) : undefined
   // An Ingress already routing to this workload's Service is the one to edit.
   const existing = eligible && service
@@ -181,7 +178,17 @@ export function SetIngressAction({ data, namespace, name, onOpenResource }: {
       <Route className="w-3.5 h-3.5" />
       Set Ingress
     </button>
-    {open && (
+    {open && (loadingRoutes ? (
+      <ActionConfirmDialog
+        open
+        onClose={() => setOpen(false)}
+        title="Set Ingress"
+        subject={{ kind: 'Ingress', namespace, name: `${target?.metadata?.name ?? name}-ingress` }}
+        effect="Loading Services and Ingresses…"
+        onConfirm={undefined}
+        confirmLabel="Review manifest"
+      />
+    ) : (
       <SetIngressDialog
         namespace={namespace}
         workloadName={target?.metadata?.name ?? name}
@@ -192,11 +199,11 @@ export function SetIngressAction({ data, namespace, name, onOpenResource }: {
         onClose={() => setOpen(false)}
         onOpenResource={(resource) => { setOpen(false); onOpenResource?.(resource) }}
       />
-    )}
+    ))}
   </>
 }
 
-function SetIngressDialog({ namespace, workloadName, services, service, existing, viaRollout, onClose, onOpenResource }: {
+function SetIngressDialog({ namespace, workloadName, services, service, existing: initialIngress, viaRollout, onClose, onOpenResource }: {
   namespace: string
   workloadName: string
   services: any[]
@@ -208,10 +215,12 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
 }) {
   const { connection } = useConnection()
   const [context] = useState(connection.context)
-  const classes = useResources<any>('ingressclasses', undefined, 'networking.k8s.io')
+  // 列表后台刷新时不切换当前草稿的创建/更新模式。
+  const [existing] = useState(initialIngress)
+  const classes = useResources<IngressClassResource>('ingressclasses', undefined, 'networking.k8s.io', { refetchOnMount: 'always' })
   const secrets = useResources<any>('secrets', namespace)
   const existingAnnotations = splitAlbAnnotations(existing?.metadata?.annotations)
-  const [form, setForm] = useState<IngressForm>(() => existing ? {
+  const [draft, setForm] = useState<IngressForm>(() => existing ? {
     name: existing.metadata?.name ?? '',
     ingressClassName: existing.spec?.ingressClassName ?? '',
     rules: (existing.spec?.rules ?? []).map((r: any) => ({
@@ -230,7 +239,7 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
     labels: kvFrom(existing.metadata?.labels),
   } : {
     name: `${workloadName}-ingress`,
-    ingressClassName: 'alb',
+    ingressClassName: '',
     rules: [{
       host: '',
       paths: [{
@@ -251,7 +260,29 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
   const [editing, setEditing] = useState(false)
   const [replace, setReplace] = useState(false)
   const contextChanged = context !== connection.context
-  const issue = formIssue(form)
+  const albClasses = (classes.data ?? [])
+    .filter((c) => c.spec?.controller === ALB_CONTROLLER && c.metadata?.name)
+    .map((c) => c.metadata.name)
+    .sort()
+  // 新建时仅自动填入唯一候选；编辑时不静默替换原有 IngressClass。
+  const ingressClassName = draft.ingressClassName || (!existing && albClasses.length === 1 ? albClasses[0] : '')
+  const form = { ...draft, ingressClassName }
+  const classSelected = albClasses.includes(ingressClassName)
+  let classIssue: string | undefined
+  if (classes.isError) {
+    classIssue = 'Could not read IngressClass resources from this cluster.'
+  } else if (!classes.data || (albClasses.length === 0 && classes.isFetching)) {
+    classIssue = 'Loading IngressClass resources…'
+  } else if (albClasses.length === 0) {
+    classIssue = classes.coverage?.status === 'complete'
+      ? 'No ALB IngressClass found. Ask your administrator to install the ALB Ingress Controller in ACK or configure an ALB IngressClass if it is already installed.'
+      : 'Could not read IngressClass resources from this cluster.'
+  } else if (!classSelected) {
+    classIssue = ingressClassName
+      ? 'The current Ingress Class is not an available ALB IngressClass.'
+      : 'Select an ALB IngressClass.'
+  }
+  const issue = classIssue ?? formIssue(form)
 
   const generate = (from: IngressForm) => yaml.stringify(buildIngress(from, namespace))
   const review = () => {
@@ -263,7 +294,7 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
     setManifestForm(form)
     setEditing(true)
   }
-  const set = (patch: Partial<IngressForm>) => setForm({ ...form, ...patch })
+  const set = (patch: Partial<IngressForm>) => setForm((current) => ({ ...current, ...patch }))
   const setRule = (index: number, patch: Partial<RuleRow>) => set({ rules: updateRow(form.rules, index, patch) })
   const setPath = (ruleIndex: number, pathIndex: number, patch: Partial<PathRow>) =>
     setRule(ruleIndex, { paths: updateRow(form.rules[ruleIndex].paths, pathIndex, patch) })
@@ -273,9 +304,8 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
     const first = svc?.spec?.ports?.[0]
     setPath(ruleIndex, pathIndex, { service: serviceName, port: first ? String(first.port) : '' })
   }
-  const gateway = GATEWAYS.find((g) => g.className === form.ingressClassName.trim())?.label
-  // ALB 注解目录只在 ALB 网关下展示；已有目录行时保留可见，避免隐藏已填配置。
-  const showAdvanced = form.ingressClassName.trim() === 'alb' || form.advanced.length > 0
+  // 新建默认使用 ALB；编辑时也显示已填的 ALB 注解，避免隐藏原有配置。
+  const showAdvanced = !existing || classSelected || form.advanced.length > 0
   const usedKeys = new Set(form.advanced.map((r) => r.key))
   // 可检索选择器：过滤同时命中键名与说明；中文界面下说明已被词典汉化，
   // 故额外拿 __RADAR_ZH_DICT 的译文参与匹配，支持中文搜索。
@@ -298,14 +328,16 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
   const addAdvanced = (key: string) => {
     const def = albDef(key)
     if (!def) return
-    set({ advanced: [...form.advanced, { key, svc: def.key.includes('{svcName}') ? service?.metadata?.name ?? '' : '', value: def.defaultValue ?? '' }] })
+    const backends = new Set(form.rules.flatMap((rule) => rule.paths.map((path) => path.service).filter(Boolean)))
+    const svc = def.key.includes('{svcName}') && backends.size === 1 ? [...backends][0] : ''
+    set({ advanced: [...form.advanced, { key, svc, value: def.defaultValue ?? '' }] })
     setAnnoQuery('')
     setAnnoActive(0)
     setAnnoPickerOpen(false)
   }
 
   if (contextChanged) return <ActionConfirmDialog open onClose={onClose} onConfirm={() => {}} title="Set Ingress" subject={{ kind: 'Ingress', namespace, name: form.name || 'new ingress' }} context={context || undefined} effect="The Kubernetes context changed." confirmLabel="Review manifest" disabledReason="Close this dialog and start again in the current context." />
-  if (replace) return <ConfirmDialog open onClose={() => setReplace(false)} onConfirm={() => { setManifest(generate(form)); setManifestForm(form); setReplace(false); setEditing(true) }} variant="warning" showWarning={false} title="Replace the current manifest?" message="Rebuilding uses your setup choices and discards the edited YAML." confirmLabel="Replace manifest" cancelLabel="Keep editing setup" />
+  if (replace) return <ConfirmDialog open onClose={() => setReplace(false)} onConfirm={() => { setManifest(generate(form)); setManifestForm(form); setReplace(false); setEditing(true) }} confirmDisabled={Boolean(issue)} details={issue} variant="warning" showWarning={false} title="Replace the current manifest?" message="Rebuilding uses your setup choices and discards the edited YAML." confirmLabel="Replace manifest" cancelLabel="Keep editing setup" />
   if (editing && manifest !== null) return <CreateResourceDialog
     open
     onClose={onClose}
@@ -326,12 +358,11 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
     subject={{ kind: 'Ingress', namespace, name: form.name.trim() || 'new ingress' }}
     context={context || undefined}
     effect={existing
-      ? 'Update the Ingress routing to the Service of this workload, then review the exact manifest before anything is written.'
+      ? 'Update the Ingress routing rules, then review the exact manifest before anything is written.'
       : 'Create an Ingress for this workload, then review the exact manifest before anything is written.'}
     confirmLabel="Review manifest"
-    incompleteReason={issue}
+    incompleteReason={classIssue ? undefined : issue}
     notes={[
-      'The backend pre-fills from the Service that selects this workload.',
       'Advanced configuration lists the supported ALB Ingress annotations.',
       ...(viaRollout ? ['The Rollout references a Deployment (workloadRef) — this action applies to that Deployment.'] : []),
     ]}
@@ -342,26 +373,28 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
       <div>
         <span className="text-xs font-medium text-theme-text-secondary">Gateway type</span>
         <div className="mt-1 flex" role="group" aria-label="Gateway type">
-          {GATEWAYS.map((g, i) => (
-            <button
-              key={g.label}
-              type="button"
-              disabled={g.todo}
-              aria-pressed={gateway === g.label}
-              onClick={() => set({ ingressClassName: g.className })}
-              className={`px-3 py-1.5 text-xs border border-theme-border ${i > 0 ? '-ml-px' : ''} ${g.todo ? 'cursor-not-allowed opacity-50' : gateway === g.label ? 'border-accent-text text-accent-text font-medium' : 'text-theme-text-secondary hover:text-theme-text-primary'}`}
-            >
-              {g.todo ? `${g.label} (TODO)` : g.label}
-            </button>
-          ))}
+          <button type="button" aria-pressed="true" className="px-3 py-1.5 text-xs border border-accent-text text-accent-text font-medium">ALB Ingress</button>
+          <button type="button" disabled className="-ml-px px-3 py-1.5 text-xs border border-theme-border cursor-not-allowed opacity-50">APIG Ingress (TODO)</button>
         </div>
       </div>
-      <TextField id="gw-set-ingress-class" label="Ingress Class" value={form.ingressClassName} onChange={(ingressClassName) => set({ ingressClassName })} placeholder="alb" list="gw-set-ingress-classes" />
-      <datalist id="gw-set-ingress-classes">
-        {(classes.data ?? []).map((c: any) => <option key={c.metadata?.name} value={c.metadata?.name} />)}
-      </datalist>
+      <Field label="Ingress Class">
+        <select
+          id="gw-set-ingress-class"
+          className={`${MINI} mt-1 disabled:opacity-60`}
+          value={ingressClassName}
+          onChange={(e) => set({ ingressClassName: e.target.value })}
+          disabled={classes.isError || albClasses.length === 0}
+          aria-describedby={classIssue ? 'gw-set-ingress-class-status' : undefined}
+        >
+          <option value="" disabled>Select an ALB IngressClass</option>
+          {ingressClassName && !classSelected && <option value={ingressClassName} disabled>{ingressClassName}</option>}
+          {albClasses.map((name) => <option key={name} value={name}>{name}</option>)}
+        </select>
+      </Field>
+      {classIssue && <p id="gw-set-ingress-class-status" role="status" className="text-xs text-theme-text-secondary">{classIssue}</p>}
       <div className="space-y-2">
         <span className="text-xs font-medium text-theme-text-secondary">Rules</span>
+        {!existing && service && <p className="text-xs text-theme-text-secondary">The default backend comes from this workload and can be changed.</p>}
         {form.rules.map((rule, ri) => (
           <section key={ri} className="rounded-lg border border-theme-border p-3">
             <div className="flex items-center justify-between">
@@ -376,30 +409,45 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
                 <span className="text-xs text-theme-text-tertiary">Path mappings</span>
                 {rule.paths.map((row, pi) => {
                   const svc = services.find((s: any) => s.metadata?.name === row.service)
+                  const pathId = `${ri + 1}-${pi + 1}`
+                  const portsId = `gw-set-ingress-ports-${pathId}`
                   return (
-                    <div key={pi} className="flex items-end gap-2">
-                      <div className="grid flex-1 gap-2 sm:grid-cols-4">
-                        <input aria-label={`Rule path ${ri + 1}-${pi + 1}`} className={MINI} value={row.path} placeholder="/" onChange={(e) => setPath(ri, pi, { path: e.target.value })} />
-                        <select aria-label={`Path type ${ri + 1}-${pi + 1}`} className={MINI} value={row.pathType} onChange={(e) => setPath(ri, pi, { pathType: e.target.value as PathType })}>
-                          <option value="Prefix">Prefix match (Prefix)</option>
-                          <option value="Exact">Exact match (Exact)</option>
-                          <option value="ImplementationSpecific">Implementation-specific (ImplementationSpecific)</option>
-                        </select>
-                        <select aria-label={`Backend service ${ri + 1}-${pi + 1}`} className={MINI} value={row.service} onChange={(e) => pickService(ri, pi, e.target.value)}>
-                          <option value="">Select a service</option>
-                          {services.map((s: any) => <option key={s.metadata?.name} value={s.metadata?.name}>{s.metadata?.name}</option>)}
-                        </select>
-                        <input aria-label={`Backend port ${ri + 1}-${pi + 1}`} className={MINI} value={row.port} placeholder="80" list={`gw-set-ingress-ports-${ri + 1}-${pi + 1}`} onChange={(e) => setPath(ri, pi, { port: e.target.value })} />
-                        <datalist id={`gw-set-ingress-ports-${ri + 1}-${pi + 1}`}>
+                    <div key={pi} className="space-y-2 rounded-md border border-theme-border bg-theme-surface p-2">
+                      <div className="flex items-end gap-2">
+                        <div className="grid min-w-0 flex-1 gap-2 sm:grid-cols-2">
+                          <Field label="Path">
+                            <input aria-label={`Rule path ${pathId}`} className={`${MINI} mt-1`} value={row.path} placeholder="/" onChange={(e) => setPath(ri, pi, { path: e.target.value })} />
+                          </Field>
+                          <Field label="Path type">
+                            <select aria-label={`Path type ${pathId}`} className={`${MINI} mt-1`} value={row.pathType} onChange={(e) => setPath(ri, pi, { pathType: e.target.value as PathType })}>
+                              <option value="Prefix">Prefix match (Prefix)</option>
+                              <option value="Exact">Exact match (Exact)</option>
+                              <option value="ImplementationSpecific">Implementation-specific (ImplementationSpecific)</option>
+                            </select>
+                          </Field>
+                        </div>
+                        <button type="button" aria-label={`Remove path ${pathId}`} onClick={() => setRule(ri, { paths: rule.paths.filter((_, i) => i !== pi) })} className="shrink-0 rounded p-1 text-theme-text-tertiary hover:text-red-400">
+                          <Minus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                      <div className="grid gap-2 border-t border-theme-border pt-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,9rem)]">
+                        <Field label="Backend Service">
+                          <select aria-label={`Backend service ${pathId}`} className={`${MINI} mt-1 font-mono`} value={row.service} onChange={(e) => pickService(ri, pi, e.target.value)}>
+                            <option value="">Select a service</option>
+                            {row.service && !svc && <option data-no-translate value={row.service}>{row.service}</option>}
+                            {services.map((s: any) => <option data-no-translate key={s.metadata?.name} value={s.metadata?.name}>{s.metadata?.name}</option>)}
+                          </select>
+                        </Field>
+                        <Field label="Backend port">
+                          <input aria-label={`Backend port ${pathId}`} className={`${MINI} mt-1 font-mono`} value={row.port} list={portsId} onChange={(e) => setPath(ri, pi, { port: e.target.value })} />
+                        </Field>
+                        <datalist id={portsId}>
                           {(svc?.spec?.ports ?? []).flatMap((p: any) => [
                             <option key={`n${p.port}`} value={String(p.port)} />,
                             ...(p.name ? [<option key={`s${p.name}`} value={p.name} />] : []),
                           ])}
                         </datalist>
                       </div>
-                      <button type="button" aria-label={`Remove path ${ri + 1}-${pi + 1}`} onClick={() => setRule(ri, { paths: rule.paths.filter((_, i) => i !== pi) })} className="shrink-0 rounded p-1 text-theme-text-tertiary hover:text-red-400">
-                        <Minus className="h-3.5 w-3.5" />
-                      </button>
                     </div>
                   )
                 })}

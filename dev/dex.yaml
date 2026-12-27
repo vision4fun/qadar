@@ -10,7 +10,7 @@ staticClients:
     secret: radar-secret
     name: Radar
     redirectURIs:
-      # 多集群网关唯一 OIDC 回调（根目录 run-gateway.sh 的 PORT，默认 9290）
+      # 多集群网关唯一 OIDC 回调（根目录 run.sh 的 PORT，默认 9290）
       - http://localhost:9290/auth/callback
       # 单机 Radar 默认端口（radar --auth-mode=oidc --port 9280）
       - http://localhost:9280/auth/callback

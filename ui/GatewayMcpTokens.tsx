@@ -14,7 +14,7 @@ interface APIToken {
   name: string
   username: string
   createdAt: string
-  expiresAt?: string
+  expiresAt: string
   lastUsedAt?: string
 }
 
@@ -37,7 +37,6 @@ const inputClass =
   'placeholder:text-theme-text-disabled focus:border-skyhook-500 focus:outline-none'
 
 const EXPIRY_OPTIONS = [
-  { days: 0, label: 'No expiry' },
   { days: 30, label: '30 days' },
   { days: 90, label: '90 days' },
   { days: 365, label: '1 year' },
@@ -131,7 +130,7 @@ export function GatewayMcpTokens({ open, mcpUrl }: { open: boolean; mcpUrl: stri
   })
 
   const [name, setName] = useState('')
-  const [days, setDays] = useState(0)
+  const [days, setDays] = useState(EXPIRY_OPTIONS[0].days)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [created, setCreated] = useState('')
@@ -200,7 +199,7 @@ export function GatewayMcpTokens({ open, mcpUrl }: { open: boolean; mcpUrl: stri
               <span className="block truncate text-sm font-medium text-theme-text-primary">{t.name}</span>
               <span className="block truncate text-[11px] text-theme-text-tertiary">
                 Created {fmtDate(t.createdAt)}
-                {' · '}{t.expiresAt ? `Expires ${fmtDate(t.expiresAt)}` : 'No expiry'}
+                {' · '}{`Expires ${fmtDate(t.expiresAt)}`}
                 {' · '}{t.lastUsedAt ? `Last used ${fmtDate(t.lastUsedAt)}` : 'Never used'}
               </span>
             </span>
@@ -276,7 +275,7 @@ export function GatewayMcpTokens({ open, mcpUrl }: { open: boolean; mcpUrl: stri
                   <span className="block truncate text-[11px] text-theme-text-tertiary">
                     <span className="text-theme-text-secondary">{t.username} · </span>
                     Created {fmtDate(t.createdAt)}
-                    {' · '}{t.expiresAt ? `Expires ${fmtDate(t.expiresAt)}` : 'No expiry'}
+                    {' · '}{`Expires ${fmtDate(t.expiresAt)}`}
                     {' · '}{t.lastUsedAt ? `Last used ${fmtDate(t.lastUsedAt)}` : 'Never used'}
                   </span>
                 </span>

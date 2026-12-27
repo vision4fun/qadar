@@ -10,8 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-
-	pkgauth "github.com/skyhook-io/radar/pkg/auth"
+	"time"
 )
 
 // Cluster management API, consumed by the Settings → Multi-Cluster page.
@@ -30,10 +29,39 @@ import (
 // callers see none. Connection details (context, Prometheus URL/auth) are
 // operator information and only reach a logged-in super admin.
 func (g *gateway) handleListClusters(w http.ResponseWriter, r *http.Request) {
-	st := g.sup.status()
-	if !g.isSuperAdmin(r) {
-		if session := pkgauth.ParseSessionCookie(r, g.secret); session == nil || session.User == nil {
-			st = []map[string]any{}
+	w.Header().Set("Cache-Control", "no-store")
+	st := []map[string]any{}
+	session := g.browserSession(r)
+	if r.URL.Query().Get("managed") == "1" {
+		if session == nil {
+			http.Error(w, "authentication required", http.StatusUnauthorized)
+			return
+		}
+		if ok, err := g.sup.repo.IsAdmin(session.User.Username); err != nil || !ok {
+			http.Error(w, "administrator required", http.StatusForbidden)
+			return
+		}
+		if id := r.URL.Query().Get("removal"); id != "" {
+			g.maybeSlide(w, r, session)
+			g.handleClusterRemovalStatus(w, id)
+			return
+		}
+		rows, err := g.sup.managementStatus()
+		if err != nil {
+			log.Printf("[multicluster] load managed clusters: %v", err)
+			http.Error(w, "could not load managed clusters", http.StatusServiceUnavailable)
+			return
+		}
+		g.maybeSlide(w, r, session)
+		writeJSON(w, http.StatusOK, rows)
+		return
+	}
+	if session != nil {
+		g.maybeSlide(w, r, session)
+		st = g.sup.status()
+		if ok, err := g.sup.repo.IsAdmin(session.User.Username); err == nil && ok {
+			writeJSON(w, http.StatusOK, st)
+			return
 		}
 		for _, c := range st {
 			delete(c, "context")
@@ -41,6 +69,7 @@ func (g *gateway) handleListClusters(w http.ResponseWriter, r *http.Request) {
 			delete(c, "prometheusAuth")
 			delete(c, "prometheusSingleCluster")
 			delete(c, "prometheusClusterLabel")
+			delete(c, "opsPsaExempt")
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -54,7 +83,10 @@ func (g *gateway) canAccessCluster(username, name string) bool {
 	if username == "" {
 		return false
 	}
-	if ok, err := g.sup.repo.IsAdmin(username); err == nil && ok {
+	if ok, err := g.sup.repo.IsAdmin(username); err != nil {
+		log.Printf("[multicluster] admin check for %s: %v", username, err)
+		return false
+	} else if ok {
 		return true
 	}
 	clusters, err := g.sup.repo.UserClusters(username)
@@ -74,12 +106,8 @@ func (g *gateway) canAccessCluster(username, name string) bool {
 // holds no grant on. Navigations get a notice page that lists every cluster
 // (so the user can always switch to one they can access — never a dead end);
 // API callers get the JSON error shape.
-func (g *gateway) forbiddenCluster(w http.ResponseWriter, r *http.Request, name string) {
+func (g *gateway) forbiddenCluster(w http.ResponseWriter, r *http.Request, name, username string) {
 	if isNavigation(r) {
-		var username string
-		if session := pkgauth.ParseSessionCookie(r, g.secret); session != nil && session.User != nil {
-			username = session.User.Username
-		}
 		g.renderClusterNotice(w, username,
 			"没有该集群的访问权限",
 			"你在集群 "+html.EscapeString(name)+" 没有命名空间权限。请联系管理员将你加入该集群的项目，或为你直接授予命名空间权限。下面可切换到其他集群。",
@@ -191,18 +219,6 @@ func (g *gateway) renderClusterNotice(w http.ResponseWriter, username, headline,
 	fmt.Fprint(w, clusterNoticePage(username, headline, detail, clusters))
 }
 
-// isSuperAdmin is the silent membership check for read surfaces that degrade
-// gracefully instead of rejecting (unlike authorizedWrite, which answers
-// 401/403). No bootstrap side effect: a public read never owns the gateway.
-func (g *gateway) isSuperAdmin(r *http.Request) bool {
-	session := pkgauth.ParseSessionCookie(r, g.secret)
-	if session == nil || session.User == nil {
-		return false
-	}
-	ok, err := g.sup.repo.IsAdmin(session.User.Username)
-	return err == nil && ok
-}
-
 func (g *gateway) handleAddCluster(w http.ResponseWriter, r *http.Request) {
 	if !g.authorizedWrite(w, r) {
 		return
@@ -217,6 +233,7 @@ func (g *gateway) handleAddCluster(w http.ResponseWriter, r *http.Request) {
 		PrometheusClusterLabel  string            `json:"prometheusClusterLabel"`
 		Production              bool              `json:"production"`
 		ConfirmPolicy           string            `json:"confirmPolicy"`
+		OpsPSAExempt            bool              `json:"opsPsaExempt"`
 		Params                  map[string]string `json:"params"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
@@ -237,11 +254,19 @@ func (g *gateway) handleAddCluster(w http.ResponseWriter, r *http.Request) {
 		PrometheusURL: strings.TrimSpace(req.PrometheusURL), PrometheusHeader: strings.TrimSpace(req.PrometheusHeader),
 		PrometheusSingleCluster: req.PrometheusSingleCluster, PrometheusClusterLabel: strings.TrimSpace(req.PrometheusClusterLabel),
 		Production: req.Production, ConfirmPolicy: strings.TrimSpace(req.ConfirmPolicy),
+		OpsPSAExempt: req.OpsPSAExempt,
 	}
-	if err := g.sup.addCluster(rec, params); err != nil {
+	if err := g.sup.addCluster(r.Context(), rec, params); err != nil {
 		msg := err.Error()
 		code := http.StatusBadRequest
-		if strings.Contains(msg, "already exists") || strings.Contains(msg, "duplicate") {
+		switch {
+		case errors.Is(err, adoptionTimedOut):
+			code = http.StatusGatewayTimeout
+		case errors.Is(err, adoptionUnreachable):
+			code = http.StatusBadGateway
+		case errors.Is(err, adoptionUnauthorized), errors.Is(err, adoptionForbidden):
+			code = http.StatusUnprocessableEntity
+		case strings.Contains(msg, "already exists") || strings.Contains(msg, "duplicate"):
 			code = http.StatusConflict
 		}
 		http.Error(w, msg, code)
@@ -254,6 +279,83 @@ func (g *gateway) handleAddCluster(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type clusterRemovalResult struct {
+	Removed               string `json:"removed"`
+	RBACCleanupIncomplete bool   `json:"rbacCleanupIncomplete,omitempty"`
+}
+
+type clusterRemoval struct {
+	name, timelineID string
+	finished         time.Time
+	result           clusterRemovalResult
+	err              error
+}
+
+// startClusterRemoval 不等待生命周期锁。同一纳管记录的未完成任务共用回执。
+func (g *gateway) startClusterRemoval(name string) (string, error) {
+	rec, err := g.sup.clusterForRemoval(name)
+	if err != nil {
+		return "", err
+	}
+	g.removalMu.Lock()
+	defer g.removalMu.Unlock()
+	if g.removals == nil {
+		g.removals = make(map[string]*clusterRemoval)
+	}
+	for id, job := range g.removals {
+		if job.finished.IsZero() && job.name == name && job.timelineID == rec.TimelineID {
+			return id, nil
+		}
+		if !job.finished.IsZero() && time.Since(job.finished) > 10*time.Minute {
+			delete(g.removals, id)
+		}
+	}
+	id, err := newTimelineID()
+	if err != nil {
+		return "", err
+	}
+	job := &clusterRemoval{name: name, timelineID: rec.TimelineID}
+	g.removals[id] = job
+	go func() {
+		incomplete, err := g.sup.removeClusterMatching(name, &rec.TimelineID)
+		g.removalMu.Lock()
+		defer g.removalMu.Unlock()
+		job.result = clusterRemovalResult{Removed: name, RBACCleanupIncomplete: incomplete}
+		job.err = err
+		job.finished = time.Now()
+	}()
+	return id, nil
+}
+
+func writeClusterRemovalError(w http.ResponseWriter, err error) {
+	code := http.StatusInternalServerError
+	if errors.Is(err, errClusterNotFound) {
+		code = http.StatusNotFound
+	}
+	http.Error(w, err.Error(), code)
+}
+
+func (g *gateway) handleClusterRemovalStatus(w http.ResponseWriter, id string) {
+	g.removalMu.Lock()
+	job := g.removals[id]
+	if job == nil || (!job.finished.IsZero() && time.Since(job.finished) > 10*time.Minute) {
+		g.removalMu.Unlock()
+		http.Error(w, "removal status unavailable; refresh the managed cluster list", http.StatusNotFound)
+		return
+	}
+	pending, result, err := job.finished.IsZero(), job.result, job.err
+	g.removalMu.Unlock()
+	if pending {
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "removing"})
+		return
+	}
+	if err != nil {
+		writeClusterRemovalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
 func (g *gateway) handleRemoveCluster(w http.ResponseWriter, r *http.Request, name string) {
 	if !g.authorizedWrite(w, r) {
 		return
@@ -262,16 +364,24 @@ func (g *gateway) handleRemoveCluster(w http.ResponseWriter, r *http.Request, na
 		http.Error(w, "invalid cluster name", http.StatusBadRequest)
 		return
 	}
-	if err := g.sup.removeCluster(name); err != nil {
-		if strings.Contains(err.Error(), "unknown cluster") {
-			http.Error(w, err.Error(), http.StatusNotFound)
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Header.Get("Prefer") == "respond-async" {
+		id, err := g.startClusterRemoval(name)
+		if err != nil {
+			writeClusterRemovalError(w, err)
 			return
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		w.Header().Set("Preference-Applied", "respond-async")
+		w.Header().Set("Location", "/api/clusters?managed=1&removal="+id)
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "removing"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{"removed": name})
+	incomplete, err := g.sup.removeCluster(name)
+	if err != nil {
+		writeClusterRemovalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, clusterRemovalResult{Removed: name, RBACCleanupIncomplete: incomplete})
 }
 
 // handleUpdateCluster changes an adopted cluster's kubeconfig / context /
@@ -301,6 +411,7 @@ func (g *gateway) handleUpdateCluster(w http.ResponseWriter, r *http.Request, na
 		PrometheusClusterLabel  *string `json:"prometheusClusterLabel"`
 		Production              *bool   `json:"production"`
 		ConfirmPolicy           *string `json:"confirmPolicy"`
+		OpsPSAExempt            *bool   `json:"opsPsaExempt"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON body: "+err.Error(), http.StatusBadRequest)
@@ -321,6 +432,10 @@ func (g *gateway) handleUpdateCluster(w http.ResponseWriter, r *http.Request, na
 	}
 	if !found {
 		http.Error(w, "unknown cluster: "+name, http.StatusNotFound)
+		return
+	}
+	if rec.Removing {
+		http.Error(w, "cluster removal in progress", http.StatusConflict)
 		return
 	}
 	if req.Kubeconfig != nil {
@@ -351,6 +466,9 @@ func (g *gateway) handleUpdateCluster(w http.ResponseWriter, r *http.Request, na
 	if req.ConfirmPolicy != nil {
 		rec.ConfirmPolicy = strings.TrimSpace(*req.ConfirmPolicy)
 	}
+	if req.OpsPSAExempt != nil {
+		rec.OpsPSAExempt = *req.OpsPSAExempt
+	}
 	if !rec.Production {
 		rec.ConfirmPolicy = ""
 	}
@@ -366,6 +484,12 @@ func (g *gateway) handleUpdateCluster(w http.ResponseWriter, r *http.Request, na
 		http.Error(w, msg, code)
 		return
 	}
+	// The ops gate is gateway-side reconcile policy: a change alters which
+	// namespaces ops lands in, so nudge the RBAC loop to converge promptly
+	// instead of waiting for the next full sync.
+	if req.OpsPSAExempt != nil {
+		g.sup.requestRBACReconcile()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"name": name, "url": "/c/" + name + "/", "ready": false,
@@ -375,8 +499,7 @@ func (g *gateway) handleUpdateCluster(w http.ResponseWriter, r *http.Request, na
 // authorizedWrite gates mutations: same-origin (when the browser sends an
 // Origin), a valid gateway session, and super-admin membership. The session
 // cookie is SameSite=Lax, so cross-site POSTs arrive without it and fail here
-// anyway. The very first authenticated caller bootstraps as admin, so a fresh
-// install is never locked out.
+// anyway.
 func (g *gateway) authorizedWrite(w http.ResponseWriter, r *http.Request) bool {
 	if origin := r.Header.Get("Origin"); origin != "" {
 		u, err := url.Parse(origin)
@@ -385,13 +508,11 @@ func (g *gateway) authorizedWrite(w http.ResponseWriter, r *http.Request) bool {
 			return false
 		}
 	}
-	session := pkgauth.ParseSessionCookie(r, g.secret)
-	if session == nil || session.User == nil {
-		g.unauthenticated(w, r)
+	user := g.tokenSession(w, r)
+	if user == nil {
 		return false
 	}
-	g.maybeBootstrap(session.User.Username)
-	isAdmin, err := g.sup.repo.IsAdmin(session.User.Username)
+	isAdmin, err := g.sup.repo.IsAdmin(user.Username)
 	if err != nil {
 		http.Error(w, "admin check failed: "+err.Error(), http.StatusInternalServerError)
 		return false

@@ -16,11 +16,12 @@
 
 | 项 | 要求 | 说明 |
 | --- | --- | --- |
-| 部署位置 | 独立 ECS（连同 PostgreSQL），不要跑在被纳管集群里 | 集群出问题时救援入口不能跟着失联；子进程的 informer 缓存也吃内存 |
+| 部署位置 | 单网关，使用独占主机或隔离网络，不要跑在被纳管集群里 | 共享生产环境须先完成网关到子进程的通道认证 |
+| 状态目录 | 持久化 `--state-dir` | 保存每个子进程的 kubeconfig 和隔离 HOME |
 | 入口 | `--public-url` 用 https，`--listen-address 0.0.0.0 --port 9290` | 钉钉/飞书模式的身份来自服务端 TLS 直连，必须 https |
-| 数据库 | `--postgres-dsn`，必填 | 集群清单、超管、授权、审批、配额、ACR、PAT、子进程参数，以及各子进程的 Timeline 都存这里 |
+| 数据库 | `--postgres-dsn`，必填 | 同一数据库存放网关数据和各子进程 Timeline；账号须能创建和删除专属 Timeline schema |
 | 登录 | OIDC / 钉钉 / 飞书 三选一 | IdP 侧只登记一个回调 `<public-url>/auth/callback` |
-| 超管 | 上线前用 `admins add <你的邮箱>` 预置 | 否则第一个登录的人自举成超管，可能被别人抢走 |
+| 超管 | 上线前用 `admins add <你的邮箱>` 预置 | 空名单不会通过首次登录自动授予超管 |
 | 二进制 | `--radar-bin` 指向 `./build.sh` 产出的 `radar/radar` | 子进程全部绑回环，端口不能对外暴露 |
 
 ### 1.1 纳管用的 kubeconfig 需要什么权限
@@ -94,14 +95,14 @@ Settings → Multi-Cluster（仅超管可见）→ Adopt cluster。一次填好�
 2. 建项目。项目是集群内资源，主键 `(cluster, name)`。关联本集群 namespace（可勾「自动关联同名命名空间」，不存在则创建），加成员并给角色：`readonly` 对应 `view`，`ops` 对应 `edit`。
 3. 部门自动授权（钉钉/飞书）：给部门设钉钉部门编码 code 或飞书自定义部门 ID，值与已存在的项目名相同，该部门及子部门成员登录即成为该项目 readonly。登录时快照，调岗要重新登录。
 4. OIDC 可以用 SSO groups：`radar:<cluster>:<project>[:ops]`（前缀可配）。手工授予永远优先。
-5. 生产集群用 `dual` 时，确保至少有两名可审批人（超管恒可审；否则审批人须对全部目标 namespace 持 ops），且审批人不能是申请人自己。
+5. 生产集群用 `dual` 时，确保有至少两名不同的操作员；申请人和审批人都需要当前网关与 Kubernetes 写权限。非超管须对目标 namespace 有 `ops` 授权。
 
 ### Step 5 · 给节点打归属 label
 
 节点可见性的唯一事实源是真实 Node 上的裸键 `namespace` label，值为单个 namespace 名。不打标的节点对非超管不可见。
 
 - 单节点在 Node 详情页动作条 Labels；批量在 Nodes 列表勾选后 Edit labels。
-- 网关会自动同步 `radar-multicluster-node-reader` 只读绑定（含 `metrics.k8s.io`），写操作由只读绑定自然拒绝。
+- 网关不给普通用户授予集群级 Node 或 Node 指标读取权限。普通用户的 Nodes 页只显示当前授权 namespace 下、明确打标分配的节点，仅有节点名、归属 namespace、就绪和可调度状态，不进入原生详情。
 - 一个节点只归属一个 namespace。`capacity*` / `gpus/*` 是集群级聚合，对非超管直接 403。
 
 ### Step 6 · 按需要的功能装云侧组件
@@ -802,7 +803,7 @@ kubectl get nodes <node> -o yaml | grep -E 'aliyun.com/gpu-mem|aliyun.com/gpu-co
 - 钉钉的映射键是部门编码 `code`（组织自维护，≤30 字符）；飞书的映射键是自定义部门 ID `department_id`，不是 `od-` 开头的 `open_department_id`，系统自动生成的 ID 不会命中项目名。
 - 值必须等于已存在的项目名。项目名强制小写 ASCII slug，中文部门名不参与匹配。
 - 映射父部门即覆盖其全部子部门成员；只产生 readonly，ops 不由部门产生。
-- 登录时快照：调岗、离职、新建项目、改部门编码都需重新登录才生效，会话滑动续期期间权限不变。
+- 只有下一次成功 SSO 认证才同步 IdP 组和部门快照；网关里的手工撤权不等重新登录。Cookie/PAT 不会回写旧组；需立即阻断新请求时用 `admins disable <username>`。
 - fail-closed：通讯录链任一步失败，本次登录零部门 groups（登录本身成功，手工授权不受影响，网关日志告警）。
 
 ---
@@ -841,7 +842,7 @@ kubectl get nodes <node> -o yaml | grep -E 'aliyun.com/gpu-mem|aliyun.com/gpu-co
 | 26 | GPU 共享缺 `ack-ai-installer` 与节点标签 | 共享 GPU Pod 永远 Pending | [11.3](#113-gpu-共享调度) |
 | 27 | 节点没打 `namespace` label | 非超管看不到任何节点 | [Step 5](#step-5--给节点打归属-label) |
 | 28 | 生产集群用 `dual` 但只有一名可审批人 | 变更申请无人可批，卡死 | [Step 4](#step-4--登录超管项目与授权) |
-| 29 | 超管没预置就暴露入口 | 第一个登录者自举为超管，可能被别人抢走 | [第一章](#一接入前置网关侧) |
+| 29 | 首装未用离线 CLI 预置超管 | 可以登录，但无人拥有超管权限，无法纳管集群 | [第一章](#一接入前置网关侧) |
 | 30 | 邮箱换绑或部门调岗后没重新登录 | 身份漂移、授权不迁移，部门快照不更新 | [第十二章](#十二登录与组织钉钉--飞书--oidc) |
 | 31 | 三处 Prometheus 配置不一致（网关、adapter、AHPA ConfigMap） | 部分功能有数据、部分没有，最难排 | [7.2](#72-安装与配置步骤) / [8.3](#83-ahpa弹性预测) |
 | 32 | 子进程端口对外暴露 | 绕过网关鉴权直连数据面，子进程只认 `X-Forwarded-User` | [第十四章](#十四上线前安全检查) |
@@ -853,7 +854,7 @@ kubectl get nodes <node> -o yaml | grep -E 'aliyun.com/gpu-mem|aliyun.com/gpu-co
 ## 十四、上线前安全检查
 
 - [ ] `--public-url` 是 https 且证书有效，钉钉/飞书身份依赖服务端 TLS 直连。
-- [ ] 子进程端口（`--child-port-base` 起，默认 9310）只对回环开放，安全组和防火墙不得放行。子进程 `--auth-mode=proxy` 只信 `X-Forwarded-User`，暴露即等于无鉴权。
+- [ ] 子进程端口（`--child-port-base` 起，默认 9310）只监听回环；不要公开端口。网关运行在独占主机或隔离网络；开放共享生产环境前须先完成通道认证。
 - [ ] 网关 ECS 安全组只放行入口端口（默认 9290）给预期来源，PostgreSQL 不对外。
 - [ ] 超管已用离线 CLI 预置，且至少两名可审批人（生产 `dual` 策略）。
 - [ ] Prometheus 与 ACR 凭据都用专用 RAM 用户加最小只读策略（`AliyunPrometheusMetricReadAccess`、`AliyunContainerRegistryReadOnlyAccess`），不用主账号 AK。

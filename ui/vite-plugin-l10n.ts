@@ -1,7 +1,7 @@
 // vite 插件：汉化注入（原 web/vite.config.zh.ts 的能力，l10n 资源移到
 // 仓库根目录 l10n/ 后由本插件负责注入 script 标签并在构建/开发期提供文件）。
-// 产物 dist/l10n/* 随 make embed 进入二进制，服务端 frontendHandler 会把
-// index.html 里的 src 重写为带 basePath 的绝对路径，子路径部署天然可用。
+// 网关构建使用 Vite 的绝对静态资源前缀；独立汉化版保留 /l10n/，
+// 由上游 frontendHandler 按部署的 basePath 重写。
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Plugin, ViteDevServer } from 'vite'
@@ -9,16 +9,18 @@ import type { Plugin, ViteDevServer } from 'vite'
 export function l10nInject(l10nDir: string): Plugin {
   let outDir = ''
   let isBuild = false
+  let scriptBase = '/'
   return {
     name: 'zh-cn-inject',
     configResolved(cfg) {
       isBuild = cfg.command === 'build'
       outDir = path.resolve(cfg.root, cfg.build.outDir)
+      scriptBase = isBuild && cfg.base.startsWith('/') ? cfg.base : '/'
     },
     transformIndexHtml() {
       return [
-        { tag: 'script', attrs: { src: '/l10n/zh-cn.dict.js' }, injectTo: 'head' },
-        { tag: 'script', attrs: { src: '/l10n/zh-cn.js', defer: true }, injectTo: 'head' },
+        { tag: 'script', attrs: { src: `${scriptBase}l10n/zh-cn.dict.js` }, injectTo: 'head' },
+        { tag: 'script', attrs: { src: `${scriptBase}l10n/zh-cn.js`, defer: true }, injectTo: 'head' },
       ]
     },
     configureServer(server: ViteDevServer) {
