@@ -144,15 +144,7 @@ func (g *gateway) handleCreateNamespace(w http.ResponseWriter, r *http.Request, 
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	_, err := client.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: name,
-			Labels: map[string]string{
-				"app.kubernetes.io/managed-by": "radar-multicluster",
-				psaEnforceLabel:                psaBaseline,
-			},
-		},
-	}, metav1.CreateOptions{})
+	_, err := client.CoreV1().Namespaces().Create(ctx, protectedNamespace(name), metav1.CreateOptions{})
 	if err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			http.Error(w, "namespace already exists: "+name, http.StatusConflict)

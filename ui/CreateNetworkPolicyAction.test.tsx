@@ -10,7 +10,8 @@ import { CreateNetworkPolicyAction, SetNetworkPolicyAction } from './CreateNetwo
 vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
 
 const state = vi.hoisted(() => ({
-  namespaces: [] as any[],
+  namespaces: [] as { name: string; status: string }[] | undefined,
+  namespaceReadError: false,
   deployments: [] as any[],
   networkpolicies: [] as any[],
   globalnetworkpolicies: [] as any[],
@@ -18,7 +19,11 @@ const state = vi.hoisted(() => ({
 }))
 const editor: { props: any } = { props: null }
 vi.mock('@radar-web/api/client', () => ({
-  useResources: (kind: string) => ({ data: (state as any)[kind] ?? [], isError: false }),
+  useNamespaces: () => ({ data: state.namespaces, isError: state.namespaceReadError, isPending: !state.namespaces && !state.namespaceReadError }),
+  useResources: (kind: string) => {
+    if (kind === 'namespaces') throw new Error('cluster-scoped Namespace objects are not readable for this user')
+    return { data: (state as any)[kind] ?? [], isError: false }
+  },
 }))
 vi.mock('@radar-web/api/apiResources', () => ({
   useAPIResources: () => ({ data: state.apiResources }),
@@ -56,7 +61,8 @@ let opened: any[]
 
 beforeEach(() => {
   editor.props = null
-  state.namespaces = [{ metadata: { name: 'prod' } }, { metadata: { name: 'shop' } }]
+  state.namespaces = [{ name: 'shop', status: 'Active' }, { name: 'prod', status: 'Active' }]
+  state.namespaceReadError = false
   state.deployments = [workload]
   state.networkpolicies = []
   state.globalnetworkpolicies = []
@@ -77,11 +83,13 @@ async function renderSet(data: any = workload) {
     root.render(<SetNetworkPolicyAction data={data} namespace="prod" name="nginx" onOpenResource={(r) => opened.push(r)} />)
   })
 }
-async function renderGlobal() {
+async function renderGlobal(namespaces = ['prod']) {
   await act(async () => {
-    root.render(<CreateNetworkPolicyAction namespaces={['prod']} onOpenResource={(r) => opened.push(r)} />)
+    root.render(<CreateNetworkPolicyAction namespaces={namespaces} onOpenResource={(r) => opened.push(r)} />)
   })
 }
+const policyNamespace = () => document.querySelector<HTMLSelectElement>('[aria-label="Policy namespace"]')!
+
 function button(label: string): HTMLButtonElement | undefined {
   // 模板卡按钮内含 label+description 两段文本，用前缀匹配。
   return [...document.body.querySelectorAll('button')].find((b) => b.textContent?.trim().startsWith(label)) as HTMLButtonElement | undefined
@@ -232,18 +240,47 @@ describe('CreateNetworkPolicyAction（拓扑工具栏入口）', () => {
     expect(obj.spec.podSelector).toEqual({ matchLabels: { app: 'nginx' } })
   })
 
-  it('未选命名空间时拦截审查', async () => {
-    await act(async () => {
-      root.render(<CreateNetworkPolicyAction namespaces={[]} onOpenResource={(r) => opened.push(r)} />)
-    })
+  it('未选拓扑筛选项时，使用账号可见的命名空间作为候选', async () => {
+    await renderGlobal([])
     await clickAria('Network Policy')
+    expect(Array.from(policyNamespace().options, (option) => option.value)).toEqual(['', 'prod', 'shop'])
     expect(button('Review manifest')).toBeUndefined()
     // 名称 issue 优先；填名后 namespace issue 浮现（onConfirm 置空时确认按钮不渲染）。
     await typeName('shop-guard')
     expect(document.body.textContent).toContain('Pick a namespace')
     await selectAria('Policy namespace', 'shop')
     await click('Only labeled apps')
-    expect(button('Review manifest')?.disabled).toBe(false)
+    await click('Review manifest')
+    expect(reviewed().metadata.namespace).toBe('shop')
+  })
+
+  it('命名空间加载、报错和授权结果为空时分别提示，并且不使用陈旧的预选项', async () => {
+    state.namespaces = undefined
+    await renderGlobal()
+    await clickAria('Network Policy')
+    expect(policyNamespace().disabled).toBe(true)
+    expect(document.body.textContent).toContain('Loading namespaces…')
+    await typeName('access-guard')
+    await click('Only labeled apps')
+    state.namespaceReadError = true
+    state.namespaces = [{ name: 'prod', status: 'Active' }]
+    await renderGlobal()
+    expect(policyNamespace().value).toBe('')
+    expect(document.body.textContent).toContain('Could not load namespaces for NetworkPolicy.')
+    expect(button('Review manifest')).toBeUndefined()
+    state.namespaceReadError = false
+    state.namespaces = []
+    await renderGlobal()
+    expect(document.body.textContent).toContain('No accessible namespaces for NetworkPolicy.')
+    expect(button('Review manifest')).toBeUndefined()
+    state.namespaces = [{ name: 'shop', status: 'Active' }]
+    await renderGlobal()
+    expect(policyNamespace().disabled).toBe(false)
+    expect(policyNamespace().value).toBe('')
+    expect(button('Review manifest')).toBeUndefined()
+    await selectAria('Policy namespace', 'shop')
+    await click('Review manifest')
+    expect(reviewed().metadata).toEqual({ name: 'access-guard', namespace: 'shop' })
   })
 
   it('公网来源白名单模板：空 CIDR 拦截，填齐后含 SLB 健康检查网段', async () => {

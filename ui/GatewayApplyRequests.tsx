@@ -1,16 +1,14 @@
 // 网关审批队列（首页 Approvals 卡片）：生产集群 dual 策略下被拦截的
 // Tier-1 写请求在此列出——申请人看到自己的申请（可撤销），有权限的第二人
-// （对全部目标 namespace 持 ops 授权，或超管）看到待审队列，批准后网关以
-// 审批人身份重放原始请求。数据源 /api/apply-requests 已按可见性过滤。
-// 由 ui/patches.ts 注入 HomeView；组件自带 multiClusterGateway 门控，
-// 且只在有待办（待审或本人 pending/failed）时渲染，不占首页空态空间。
+// （对目标 namespace 持 ops 授权，或超管）看到待审队列。批准后网关以
+// 申请人身份执行；执行中或结果待核对时不提供重复批准按钮。
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ClipboardCheck } from 'lucide-react'
 import { clsx } from 'clsx'
 import { useCapabilitiesContext } from '@radar-web/contexts/CapabilitiesContext'
 
-type ApplyStatus = 'pending' | 'applied' | 'rejected' | 'failed' | 'cancelled'
+type ApplyStatus = 'pending' | 'executing' | 'unknown' | 'applied' | 'rejected' | 'failed' | 'cancelled'
 
 interface ApplyRequest {
   id: number
@@ -62,6 +60,8 @@ const sectionTitleClass = 'text-xs font-semibold uppercase tracking-wider text-t
 
 const STATUS_LABEL: Record<ApplyStatus, string> = {
   pending: 'Pending review',
+  executing: 'Executing',
+  unknown: 'Needs verification',
   applied: 'Applied',
   rejected: 'Rejected',
   failed: 'Apply failed',
@@ -73,7 +73,8 @@ function StatusBadge({ status }: { status: ApplyStatus }) {
     <span className={clsx(
       'shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium',
       status === 'applied' && 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400',
-      status === 'pending' && 'bg-amber-500/15 text-amber-600 dark:text-amber-400',
+      (status === 'pending' || status === 'unknown') && 'bg-amber-500/15 text-amber-600 dark:text-amber-400',
+      status === 'executing' && 'bg-skyhook-500/15 text-theme-text-primary',
       (status === 'rejected' || status === 'failed') && 'bg-red-500/15 text-red-600 dark:text-red-400',
       status === 'cancelled' && 'bg-theme-surface text-theme-text-tertiary',
     )}>{STATUS_LABEL[status]}</span>
@@ -102,17 +103,17 @@ export function GatewayApplyRequests({ active }: { active: boolean }) {
     queryKey: ['gateway-apply-requests'],
     queryFn: () => apiJSON<ApplyListResponse>('/api/apply-requests'),
     enabled: capabilities.multiClusterGateway,
-    refetchInterval: active ? 30_000 : false,
+    refetchInterval: query => active ? (query.state.data?.requests.some(r => r.status === 'executing') ? 2_000 : 15_000) : false,
   })
   const requests = data?.requests ?? []
   const username = data?.username ?? ''
-  // Own rows still needing action; terminal history has no place on Home.
-  const mine = requests.filter(r => r.requester === username && (r.status === 'pending' || r.status === 'failed'))
-  // Self-approval is impossible server-side; keep own rows out of the queue.
-  const queue = requests.filter(r => r.requester !== username && (r.status === 'pending' || r.status === 'failed'))
+  const attention = requests.filter(r => r.status === 'pending' || r.status === 'executing' || r.status === 'unknown' || r.status === 'failed')
+  const mine = attention.filter(r => r.requester === username)
+  const queue = attention.filter(r => r.requester !== username && r.status === 'pending')
+  const outcomes = attention.filter(r => r.requester !== username && r.status !== 'pending')
   const invalidate = () => { void queryClient.invalidateQueries({ queryKey: ['gateway-apply-requests'] }) }
 
-  if (!capabilities.multiClusterGateway || !data || (queue.length === 0 && mine.length === 0)) return null
+  if (!capabilities.multiClusterGateway || !data || attention.length === 0) return null
 
   return (
     <div className="rounded-xl border border-amber-500/30 bg-theme-surface shadow-theme-sm">
@@ -121,7 +122,7 @@ export function GatewayApplyRequests({ active }: { active: boolean }) {
           <ClipboardCheck className="h-4 w-4 text-amber-500" />
           <span className="text-xs font-semibold uppercase tracking-wider text-amber-600 dark:text-amber-400">Approvals</span>
         </div>
-        <span className="badge rounded-full status-degraded">{queue.length + mine.length}</span>
+        <span className="badge rounded-full status-degraded">{attention.length}</span>
       </div>
       <div className="space-y-5 px-5 py-4">
         <p className="text-xs text-theme-text-tertiary">
@@ -132,6 +133,14 @@ export function GatewayApplyRequests({ active }: { active: boolean }) {
             <h4 className={sectionTitleClass}>Writes to review</h4>
             <div className="mt-2 space-y-2">
               {queue.map(req => <ReviewRow key={req.id} req={req} onChanged={invalidate} />)}
+            </div>
+          </div>
+        )}
+        {outcomes.length > 0 && (
+          <div>
+            <h4 className={sectionTitleClass}>Execution follow-up</h4>
+            <div className="mt-2 space-y-2">
+              {outcomes.map(req => <ReviewRow key={req.id} req={req} onChanged={invalidate} />)}
             </div>
           </div>
         )}
@@ -164,6 +173,7 @@ function RequestFacts({ req }: { req: ApplyRequest }) {
         </details>
       )}
       {req.applyError && <div className="mt-0.5 text-xs text-red-500">{req.applyError}</div>}
+      {req.status === 'unknown' && <p className="mt-1 text-xs text-theme-text-secondary">Check the live resource before submitting another request. This write will not be retried.</p>}
       {req.reviewComment && <div className="mt-0.5 text-xs text-theme-text-tertiary">Review: {req.reviewComment}</div>}
       {req.reviewer && (
         <div className="mt-0.5 text-[11px] text-theme-text-tertiary">
@@ -187,10 +197,10 @@ function ReviewRow({ req, onChanged }: { req: ApplyRequest; onChanged: () => voi
       await postJSON(`/api/apply-requests/${req.id}/${action}`, { comment: reviewComment })
       setRejecting(false)
       setComment('')
-      onChanged()
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
+      onChanged()
       setBusy(false)
     }
   }
@@ -201,15 +211,10 @@ function ReviewRow({ req, onChanged }: { req: ApplyRequest; onChanged: () => voi
         <span className="font-mono text-xs text-theme-text-primary">#{req.id} · {req.cluster}</span>
         <span className="flex items-center gap-2">
           <StatusBadge status={req.status} />
-          <button type="button" className={primaryButtonClass} disabled={busy} onClick={() => decide('approve')}>
-            {req.status === 'failed' ? 'Retry apply' : 'Approve'}
-          </button>
-          <button
-            type="button"
-            className={smallButtonClass}
-            disabled={busy || req.status === 'failed'}
-            onClick={() => { setRejecting(true); setComment('') }}
-          >Reject</button>
+          {req.status === 'pending' && <>
+            <button type="button" className={primaryButtonClass} disabled={busy} onClick={() => decide('approve')}>Approve</button>
+            <button type="button" className={smallButtonClass} disabled={busy} onClick={() => { setRejecting(true); setComment('') }}>Reject</button>
+          </>}
         </span>
       </div>
       <div className="mt-1 text-xs text-theme-text-secondary">
@@ -217,7 +222,7 @@ function ReviewRow({ req, onChanged }: { req: ApplyRequest; onChanged: () => voi
       </div>
       <RequestFacts req={req} />
       {error && <p className="mt-1 text-xs text-red-500">{error}</p>}
-      {rejecting && (
+      {rejecting && req.status === 'pending' && (
         <div className="mt-2 flex items-center gap-2">
           <input
             className="w-full rounded-md border border-theme-border bg-theme-surface px-2.5 py-1.5 text-sm text-theme-text-primary placeholder:text-theme-text-disabled focus:border-skyhook-500 focus:outline-none"

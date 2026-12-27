@@ -53,11 +53,12 @@ func (g *gateway) serveTokensAPI(w http.ResponseWriter, r *http.Request) {
 // tokenSession resolves the browser session or answers 401 — token management
 // is deliberately session-only (see the file comment).
 func (g *gateway) tokenSession(w http.ResponseWriter, r *http.Request) *pkgauth.User {
-	session := pkgauth.ParseSessionCookie(r, g.secret)
+	session := g.browserSession(r)
 	if session == nil || session.User == nil {
 		g.unauthenticated(w, r)
 		return nil
 	}
+	g.maybeSlide(w, r, session)
 	return session.User
 }
 
@@ -89,8 +90,7 @@ func (g *gateway) handleListMyTokens(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"tokens": tokens})
 }
 
-// maxTokenExpiryDays bounds the optional absolute lifetime (~10 years);
-// zero/omitted means the token never expires (revocation stays available).
+// maxTokenExpiryDays 限制令牌的绝对生命周期。
 const maxTokenExpiryDays = 3650
 
 func (g *gateway) handleCreateToken(w http.ResponseWriter, r *http.Request) {
@@ -114,16 +114,12 @@ func (g *gateway) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "name is required (max 100 characters, single line)", http.StatusBadRequest)
 		return
 	}
-	if req.ExpiresInDays < 0 || req.ExpiresInDays > maxTokenExpiryDays {
-		http.Error(w, "expiresInDays must be 0 (no expiry) or 1-3650", http.StatusBadRequest)
+	if req.ExpiresInDays < 1 || req.ExpiresInDays > maxTokenExpiryDays {
+		http.Error(w, "expiresInDays must be between 1 and 3650", http.StatusBadRequest)
 		return
 	}
-	var expiresAt *time.Time
-	if req.ExpiresInDays > 0 {
-		t := time.Now().AddDate(0, 0, req.ExpiresInDays)
-		expiresAt = &t
-	}
-	rec, plaintext, err := g.sup.repo.CreateToken(user.Username, name, user.Groups, expiresAt)
+	expiresAt := time.Now().AddDate(0, 0, req.ExpiresInDays)
+	rec, plaintext, err := g.sup.repo.CreateToken(user.Username, name, expiresAt)
 	if err != nil {
 		if errors.Is(err, errTokenLimit) {
 			http.Error(w, err.Error(), http.StatusConflict)
@@ -172,29 +168,4 @@ func (g *gateway) handleDeleteAnyToken(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"removed": id})
-}
-
-// patUser resolves a presented personal access token into the issuing user,
-// or nil when the request carries none / an unknown / expired / revoked one
-// (the caller then falls back to the session cookie). The group snapshot is
-// the identity at mint time; syncSSOIdentity still reconciles it against the
-// store, and the child enforces the user's Kubernetes RBAC as usual.
-func (g *gateway) patUser(r *http.Request) *pkgauth.User {
-	h := r.Header.Get("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
-		return nil
-	}
-	plaintext := strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
-	if !strings.HasPrefix(plaintext, patPrefix) {
-		return nil
-	}
-	hash := hashAPIToken(plaintext)
-	rec, groups, err := g.sup.repo.TokenByHash(hash)
-	if err != nil {
-		return nil
-	}
-	if err := g.sup.repo.TouchToken(hash); err != nil {
-		debugf("[multicluster] token last-used update: %v", err)
-	}
-	return &pkgauth.User{Username: rec.Username, Groups: groups}
 }

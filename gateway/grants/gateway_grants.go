@@ -14,8 +14,6 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	pkgauth "github.com/skyhook-io/radar/pkg/auth"
 )
 
 // Authorization management API, consumed by Settings → Access. Projects are
@@ -31,7 +29,7 @@ import (
 //	GET/POST   /api/users/<user>/namespaces                      → direct grants
 //	DELETE     /api/users/<user>/namespaces/<cluster>/<ns>
 //	GET        /api/users                                        → user overview (admin flag + effective grants)
-//	GET        /api/me/grants                                    → own effective grants
+//	GET        /api/me/grants[?cluster=<c>]                       → own effective grants
 //
 // Everything except /api/me/grants requires a super admin (authorizedWrite,
 // same-origin included). Every mutation persists to PG and returns immediately,
@@ -508,6 +506,7 @@ func (g *gateway) handleListUsers(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		g.sup.annotateGatedOps(r.Context(), rec, grants)
 		for _, gr := range grants {
 			byUser[gr.Username] = append(byUser[gr.Username], gr)
 		}
@@ -603,25 +602,31 @@ type myGrant struct {
 	Namespace string   `json:"namespace"`
 	Role      string   `json:"role"`
 	Sources   []string `json:"sources"`
+	Gated     bool     `json:"gated,omitempty"`
 }
 
-// handleMyGrants reports the caller's resolved permissions across every
-// adopted cluster. Login is the only requirement — this feeds the user's own
+// handleMyGrants 返回当前账号的授权，可按集群缩小范围。
+// Login is the only requirement — this feeds the user's own
 // view, never management. Super admins carry admin:true (their reach is
 // cluster-admin, not namespace grants).
 func (g *gateway) handleMyGrants(w http.ResponseWriter, r *http.Request) {
-	session := pkgauth.ParseSessionCookie(r, g.secret)
-	if session == nil || session.User == nil {
-		g.unauthenticated(w, r)
+	user := g.tokenSession(w, r)
+	if user == nil {
 		return
 	}
-	username := session.User.Username
+	username := user.Username
 	repo := g.sup.repo
 	isAdmin, err := repo.IsAdmin(username)
 	if err != nil {
 		http.Error(w, "admin check failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
+	if isAdmin {
+		writeJSON(w, http.StatusOK, map[string]any{"username": username, "admin": true, "grants": []myGrant{}})
+		return
+	}
+	cluster := r.URL.Query().Get("cluster")
 	recs, err := repo.ListClusters()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -631,19 +636,30 @@ func (g *gateway) handleMyGrants(w http.ResponseWriter, r *http.Request) {
 	byKey := map[string]*myGrant{}
 	var order []string
 	for _, rec := range recs {
+		if rec.Removing || (cluster != "" && rec.Name != cluster) {
+			continue
+		}
 		grants, err := repo.EffectiveGrants(rec.Name)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		own := grants[:0]
 		for _, gr := range grants {
-			if gr.Username != username {
-				continue
+			if gr.Username == username {
+				own = append(own, gr)
 			}
+		}
+		g.sup.annotateGatedOps(r.Context(), rec, own)
+		for _, gr := range own {
 			key := gr.Cluster + "/" + gr.Namespace
-			byKey[key] = &myGrant{Cluster: gr.Cluster, Namespace: gr.Namespace, Role: gr.Role}
+			byKey[key] = &myGrant{Cluster: gr.Cluster, Namespace: gr.Namespace, Role: gr.Role, Gated: gr.Gated}
 			order = append(order, key)
 		}
+	}
+	if len(order) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"username": username, "admin": false, "grants": []myGrant{}})
+		return
 	}
 	// Source attribution: direct grants first, then every project the user
 	// belongs to. Small admin-scale data; a few extra reads per page load.
@@ -660,6 +676,9 @@ func (g *gateway) handleMyGrants(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, p := range projects {
+		if cluster != "" && p.Cluster != cluster {
+			continue
+		}
 		members, err := repo.ListProjectMembers(p.Cluster, p.Name)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -692,7 +711,7 @@ func (g *gateway) handleMyGrants(w http.ResponseWriter, r *http.Request) {
 		sort.Strings(mg.Sources)
 		out = append(out, *mg)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"username": username, "admin": isAdmin, "grants": out})
+	writeJSON(w, http.StatusOK, map[string]any{"username": username, "admin": false, "grants": out})
 }
 
 // --- shared helpers -------------------------------------------------------
@@ -736,7 +755,7 @@ func (g *gateway) clusterAdopted(name string) bool {
 		return false
 	}
 	for _, rec := range recs {
-		if rec.Name == name {
+		if rec.Name == name && !rec.Removing {
 			return true
 		}
 	}

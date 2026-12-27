@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/skyhook-io/radar/internal/k8s"
 	"sigs.k8s.io/yaml"
 )
 
@@ -25,7 +26,7 @@ func forwardedNamespaceLabels(t *testing.T, body string) map[string]any {
 }
 
 func TestApplyInjectsNamespaceBaseline(t *testing.T) {
-	gw, _, echoes := testGateway(t)
+	gw, _, echoes := testGatewayWithAdmins(t, "alice@example.com")
 
 	// A bare Namespace manifest (the CreateResourceDialog shape) arrives at
 	// the child already carrying the enforce label.
@@ -50,7 +51,7 @@ func TestApplyInjectsNamespaceBaseline(t *testing.T) {
 }
 
 func TestApplyBaselineRespectsExplicitAndOtherKinds(t *testing.T) {
-	gw, _, echoes := testGateway(t)
+	gw, _, echoes := testGatewayWithAdmins(t, "alice@example.com")
 
 	// An explicit enforce value is a deliberate choice — never overridden.
 	explicit := "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: team-a\n  labels:\n    pod-security.kubernetes.io/enforce: restricted\n"
@@ -90,7 +91,7 @@ func TestApplyBaselineRespectsExplicitAndOtherKinds(t *testing.T) {
 }
 
 func TestApplyBaselineMultiDocBundle(t *testing.T) {
-	gw, _, echoes := testGateway(t)
+	gw, _, echoes := testGatewayWithAdmins(t, "alice@example.com")
 	cm := "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cfg\n  namespace: team-a\ndata:\n  k: v\n"
 	bundle := "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: team-a\n---\n" + cm
 	rec := doJSON(gw, applyRequest("/c/alpha/api/resources/apply", bundle))
@@ -98,12 +99,11 @@ func TestApplyBaselineMultiDocBundle(t *testing.T) {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
 	forwarded := echoes["alpha"].body
-	// The ConfigMap document survives byte-identical; the Namespace document
-	// gained the label.
-	if !strings.Contains(forwarded, cm) {
+	// ConfigMap 的文档内容不变；Namespace 获得 baseline 标签。
+	if !strings.Contains(forwarded, strings.TrimSpace(cm)) {
 		t.Fatalf("ConfigMap document altered:\n%s", forwarded)
 	}
-	docs := yamlDocSeparator.Split(forwarded, -1)
+	docs := k8s.SplitYAMLDocuments(forwarded)
 	var nsLabels map[string]any
 	for _, doc := range docs {
 		if strings.Contains(doc, "kind: Namespace") {

@@ -309,7 +309,7 @@ func TestChildParamsCascadeOnClusterRemove(t *testing.T) {
 	if err := repo.SetClusterParams("alpha", map[string]string{"debug-image": "mirror.example.com/busybox:1.36"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := sup.removeCluster("alpha"); err != nil {
+	if _, err := sup.removeCluster("alpha"); err != nil {
 		t.Fatal(err)
 	}
 	if stored, _ := repo.ListClusterParams("alpha"); len(stored) != 0 {

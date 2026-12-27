@@ -115,17 +115,14 @@ func credentialSameOrigin(w http.ResponseWriter, r *http.Request) bool {
 // EffectiveGrants the RBAC sync uses, so this surface can never outrun the
 // authorization model.
 func (g *gateway) credentialAccess(w http.ResponseWriter, r *http.Request, cluster, ns string) (*pkgauth.User, bool, bool, bool) {
-	session := pkgauth.ParseSessionCookie(r, g.secret)
-	if session == nil || session.User == nil {
-		g.unauthenticated(w, r)
+	user := g.tokenSession(w, r)
+	if user == nil {
 		return nil, false, false, false
 	}
-	user := session.User
 	if msg := g.validateGrantTarget(cluster, ns); msg != "" {
 		http.Error(w, msg, http.StatusBadRequest)
 		return nil, false, false, false
 	}
-	g.maybeBootstrap(user.Username)
 	isAdmin, err := g.sup.repo.IsAdmin(user.Username)
 	if err != nil {
 		http.Error(w, "admin check failed: "+err.Error(), http.StatusInternalServerError)

@@ -29,36 +29,35 @@ func sessionRequestAs(method, path, username, body string) *http.Request {
 		r = httptest.NewRequest(method, path, nil)
 	}
 	user := &pkgauth.User{Username: username}
-	for _, c := range pkgauth.CreateSessionCookie(user, pkgauth.NewSessionID(), "", "test-secret", time.Hour, false) {
+	for _, c := range pkgauth.CreateSessionCookie(user, newGatewaySessionID(time.Now()), "", "test-secret", time.Hour, false) {
 		r.AddCookie(c)
 	}
 	return r
 }
 
-func TestAdminBootstrap(t *testing.T) {
+func TestAdminRequiresOfflineProvisioning(t *testing.T) {
 	gw, sup, _ := testGateway(t)
 	repo := sup.repo.(*memRepo)
 
-	// Before any authenticated request the roster is empty.
+	for _, request := range []struct {
+		method, path string
+		code         int
+	}{
+		{"GET", "/c/alpha/health", http.StatusForbidden},
+		{"GET", "/api/admins/me", http.StatusOK},
+		{"POST", "/api/clusters", http.StatusForbidden},
+	} {
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, sessionRequest(request.method, request.path))
+		if rec.Code != request.code {
+			t.Fatalf("%s %s: code = %d, want %d", request.method, request.path, rec.Code, request.code)
+		}
+	}
 	if admins, _ := repo.ListAdmins(); len(admins) != 0 {
-		t.Fatalf("admins before bootstrap = %v", admins)
+		t.Fatalf("authenticated requests modified the empty roster: %v", admins)
 	}
-
-	// First authenticated request registers its caller.
-	rec := httptest.NewRecorder()
-	gw.ServeHTTP(rec, sessionRequest("GET", "/c/alpha/health"))
-	if rec.Code != 200 {
-		t.Fatalf("code = %d", rec.Code)
-	}
-	if ok, _ := repo.IsAdmin("alice@example.com"); !ok {
-		t.Fatal("first caller was not bootstrapped")
-	}
-
-	// Later users do not join the roster.
-	rec = httptest.NewRecorder()
-	gw.ServeHTTP(rec, sessionRequestAs("GET", "/c/alpha/health", "bob@example.com", ""))
-	if ok, _ := repo.IsAdmin("bob@example.com"); ok {
-		t.Fatal("second caller bootstrapped too")
+	if err := adminsCommand(repo, []string{"add", "alice@example.com"}, &strings.Builder{}); err != nil {
+		t.Fatal(err)
 	}
 
 	// /api/admins/me reflects membership per user.
@@ -84,7 +83,7 @@ func TestAdminBootstrap(t *testing.T) {
 	}
 
 	// Unauthenticated /me gets the 401 oidc shape.
-	rec = httptest.NewRecorder()
+	rec := httptest.NewRecorder()
 	gw.ServeHTTP(rec, httptest.NewRequest("GET", "/api/admins/me", nil))
 	if rec.Code != 401 {
 		t.Fatalf("unauthenticated me code = %d", rec.Code)
@@ -154,18 +153,19 @@ func TestAdminGatesClusterMutations(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.RadarBin = fakeRadarBin(t)
 	repo := newMemRepo()
-	sup := runningSupervisor(t, cfg, repo)
-	fakeKube(sup)
+	sup, _ := runningSupervisorWithFakeKube(t, cfg, repo)
 	gw, err := newGateway(sup, cfg.AuthSecret, 4*time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// alice bootstraps via the setup-page adoption path.
+	if err := repo.AddAdmin("alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
 	body := `{"name":"alpha","kubeconfig":` + strconv.Quote(minimalKubeconfig) + `}`
 	rec := httptest.NewRecorder()
 	gw.ServeHTTP(rec, sessionRequestAs("POST", "/api/clusters", "alice@example.com", body))
 	if rec.Code != 201 {
-		t.Fatalf("bootstrap adopt code = %d body = %s", rec.Code, rec.Body.String())
+		t.Fatalf("admin adopt code = %d body = %s", rec.Code, rec.Body.String())
 	}
 
 	// bob (logged in, not admin) is refused for adopt, remove and roster reads.
@@ -190,10 +190,12 @@ func TestAdminRosterAPI(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.RadarBin = fakeRadarBin(t)
 	repo := newMemRepo()
-	sup := runningSupervisor(t, cfg, repo)
-	cs := fakeKube(sup)
+	sup, cs := runningSupervisorWithFakeKube(t, cfg, repo)
 	gw, err := newGateway(sup, cfg.AuthSecret, 4*time.Hour, nil)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.AddAdmin("alice@example.com"); err != nil {
 		t.Fatal(err)
 	}
 	adopt := `{"name":"alpha","kubeconfig":` + strconv.Quote(minimalKubeconfig) + `}`
@@ -297,11 +299,10 @@ func TestAdminRBACClusterLifecycle(t *testing.T) {
 	cfg.RadarBin = fakeRadarBin(t)
 	repo := newMemRepo()
 	_ = repo.AddAdmin("alice@example.com")
-	sup := runningSupervisor(t, cfg, repo)
-	cs := fakeKube(sup)
+	sup, cs := runningSupervisorWithFakeKube(t, cfg, repo)
 
 	// Adoption grants the registered admins immediately.
-	if err := sup.addCluster(ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}); err != nil {
+	if err := sup.addCluster(t.Context(), ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := cs.RbacV1().ClusterRoleBindings().Get(context.Background(), adminBindingName, metav1.GetOptions{}); err != nil {
@@ -309,8 +310,8 @@ func TestAdminRBACClusterLifecycle(t *testing.T) {
 	}
 
 	// Removing the cluster deletes the binding.
-	if err := sup.removeCluster("alpha"); err != nil {
-		t.Fatal(err)
+	if incomplete, err := sup.removeCluster("alpha"); err != nil || incomplete {
+		t.Fatalf("remove reachable cluster: incomplete=%v err=%v", incomplete, err)
 	}
 	if _, err := cs.RbacV1().ClusterRoleBindings().Get(context.Background(), adminBindingName, metav1.GetOptions{}); err == nil {
 		t.Fatal("binding survived cluster removal")
@@ -394,10 +395,8 @@ func TestAdminRBACLiveReconcile(t *testing.T) {
 	waitSubjects("bob@example.com")
 }
 
-// Adoption while the cluster is unreachable must not lose the grant: the
-// failed sync is retried once connectivity returns, without a restart and
-// without any roster change.
-func TestAdminRBACUnreachableAdoptionHeals(t *testing.T) {
+// 预检成功后如果连接中断，仍会重试权限对账，无需重启或更改管理员名单。
+func TestAdminRBACOutageAfterAdoptionProbeHeals(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.RadarBin = fakeRadarBin(t)
 	repo := newMemRepo()
@@ -408,7 +407,7 @@ func TestAdminRBACUnreachableAdoptionHeals(t *testing.T) {
 	var down atomic.Bool
 	down.Store(true)
 	sup.kubeClient = func(rec ClusterRecord) (kubernetes.Interface, error) {
-		if down.Load() {
+		if rec.TimelineID != "" && down.Load() {
 			return nil, fmt.Errorf("cluster unreachable")
 		}
 		return cs, nil
@@ -427,8 +426,8 @@ func TestAdminRBACUnreachableAdoptionHeals(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	if err := sup.addCluster(ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}); err != nil {
-		t.Fatalf("adoption must succeed while unreachable: %v", err)
+	if err := sup.addCluster(t.Context(), ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}); err != nil {
+		t.Fatalf("adoption must succeed when the probe passes: %v", err)
 	}
 	if _, err := cs.RbacV1().ClusterRoleBindings().Get(context.Background(), adminBindingName, metav1.GetOptions{}); err == nil {
 		t.Fatal("binding exists despite the cluster being unreachable")
@@ -515,8 +514,7 @@ func TestAdminRBACForeignBindingUntouched(t *testing.T) {
 			cfg.RadarBin = fakeRadarBin(t)
 			repo := newMemRepo()
 			_ = repo.AddAdmin("alice@example.com")
-			sup := runningSupervisor(t, cfg, repo)
-			cs := fakeKube(sup)
+			sup, cs := runningSupervisorWithFakeKube(t, cfg, repo)
 
 			foreign := &rbacv1.ClusterRoleBinding{
 				ObjectMeta: metav1.ObjectMeta{Name: adminBindingName},
@@ -531,7 +529,7 @@ func TestAdminRBACForeignBindingUntouched(t *testing.T) {
 			}
 
 			// Adoption must not overwrite the foreign binding.
-			if err := sup.addCluster(ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}); err != nil {
+			if err := sup.addCluster(t.Context(), ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}); err != nil {
 				t.Fatalf("adopt must succeed despite RBAC conflict: %v", err)
 			}
 			assertForeignIntact := func(stage string) {
@@ -551,8 +549,8 @@ func TestAdminRBACForeignBindingUntouched(t *testing.T) {
 			assertForeignIntact("after roster sync")
 
 			// Cluster removal must not delete it.
-			if err := sup.removeCluster("alpha"); err != nil {
-				t.Fatal(err)
+			if incomplete, err := sup.removeCluster("alpha"); err != nil || incomplete {
+				t.Fatalf("remove reachable cluster: incomplete=%v err=%v", incomplete, err)
 			}
 			assertForeignIntact("after cluster removal")
 		})

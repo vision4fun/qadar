@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/skyhook-io/radar/internal/k8s"
 	"sigs.k8s.io/yaml"
 )
 
@@ -59,22 +60,14 @@ func injectNamespaceBaseline(w http.ResponseWriter, r *http.Request, base string
 }
 
 // baselineNamespaceDocs injects the enforce label into every Namespace
-// document missing it. Non-Namespace and unparseable documents pass through
-// byte-identical — malformed YAML is the child's to reject, and a document
-// that cannot parse cannot create a namespace either. Only touched documents
-// are re-marshalled; the bundle is rejoined with standard separators, which
-// the child's splitter treats identically.
+// document missing it. 与子进程共用分割规则；未改写的文档保留内容。
 func baselineNamespaceDocs(body []byte) ([]byte, bool) {
-	docs := yamlDocSeparator.Split(string(body), -1)
+	docs := k8s.SplitYAMLDocuments(string(body))
 	out := make([]string, 0, len(docs))
 	changed := false
 	for _, doc := range docs {
-		if strings.TrimSpace(doc) == "" {
-			out = append(out, doc)
-			continue
-		}
 		var obj map[string]any
-		if err := yaml.Unmarshal([]byte(doc), &obj); err != nil || obj["kind"] != "Namespace" {
+		if err := yaml.UnmarshalStrict([]byte(doc), &obj); err != nil || obj["kind"] != "Namespace" || obj["apiVersion"] != "v1" {
 			out = append(out, doc)
 			continue
 		}

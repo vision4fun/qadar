@@ -1,21 +1,24 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/skyhook-io/radar/internal/auth"
-	pkgauth "github.com/skyhook-io/radar/pkg/auth"
+	"github.com/skyhook-io/radar/pkg/traffic"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // loginHandler serves the gateway's /auth/login|callback|logout routes.
@@ -101,23 +104,21 @@ type gateway struct {
 	secret    string
 	cookieTTL time.Duration
 	login     loginHandler
+	frontend  *gatewayFrontend
 
 	// Children come and go at runtime, so proxies are built lazily and
 	// cached for the lifetime of the child they point at.
 	proxyMu sync.Mutex
-	proxies map[string]*httputil.ReverseProxy
+	proxies map[string]childProxy
 
-	// bootstrapped settles once the first super admin is registered (or the
-	// roster is found non-empty), keeping maybeBootstrap off the hot path.
-	bootstrapped atomic.Bool
-
-	// sso caches per-user last-reconciled OIDC groups (sso_sync.go), keeping
-	// the steady-state session check off the database.
-	sso ssoSyncCache
+	removalMu sync.Mutex
+	removals  map[string]*clusterRemoval
 
 	// acrClientFor is the test seam for the ACR endpoint (gateway_acr.go);
 	// the picker itself fetches live, no gateway-side inventory cache.
 	acrClientFor func(acrConfig) *acrClient
+
+	helmIndexClient *http.Client
 
 	// nodeCache holds per-cluster node lists for the label-gated visibility
 	// filter (node_visibility.go); invalidated on node-label writes.
@@ -143,17 +144,21 @@ func newGateway(sup *supervisor, secret string, cookieTTL time.Duration, login l
 		secret:       secret,
 		cookieTTL:    cookieTTL,
 		login:        login,
-		proxies:      map[string]*httputil.ReverseProxy{},
-		sso:          ssoSyncCache{users: map[string]ssoSyncState{}},
+		proxies:      map[string]childProxy{},
 		ackSourceFor: newACKSource,
 	}, nil
+}
+
+type childProxy struct {
+	instance *child
+	proxy    *httputil.ReverseProxy
 }
 
 func (g *gateway) proxyFor(c *child) *httputil.ReverseProxy {
 	g.proxyMu.Lock()
 	defer g.proxyMu.Unlock()
-	if p := g.proxies[c.name]; p != nil {
-		return p
+	if p := g.proxies[c.name]; p.instance == c {
+		return p.proxy
 	}
 	target, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", c.port))
 	proxy := httputil.NewSingleHostReverseProxy(target)
@@ -171,7 +176,7 @@ func (g *gateway) proxyFor(c *child) *httputil.ReverseProxy {
 	director := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		director(req)
-		if isCapabilitiesPath(req.URL.Path) || isRedactablePath(req.URL.Path) || isNodeFilteredPath(req.URL.Path) || isAppsShapePath(req.URL.Path) || isCostInjectPath(req.URL.Path) {
+		if isCapabilitiesPath(req.URL.Path) || isRedactablePath(req.URL.Path) || isNodeFilteredPath(req.URL.Path) || isAppsShapePath(req.URL.Path) || isCostInjectPath(req.URL.Path) || isTrafficSourcesRead(req) {
 			req.Header.Set("Accept-Encoding", "identity")
 		}
 	}
@@ -188,13 +193,16 @@ func (g *gateway) proxyFor(c *child) *httputil.ReverseProxy {
 		if err := g.redactChildResponse(resp); err != nil {
 			return err
 		}
-		if err := g.filterNodeVisibility(resp); err != nil {
+		if err := g.filterNodeVisibility(resp, c); err != nil {
 			return err
 		}
 		if err := g.correctVirtualCapacity(resp); err != nil {
 			return err
 		}
-		return g.injectACKCost(resp)
+		if err := g.injectACKCost(resp); err != nil {
+			return err
+		}
+		return g.injectTerwayTrafficAdvice(resp, c)
 	}
 	name := c.name
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
@@ -206,10 +214,118 @@ func (g *gateway) proxyFor(c *child) *httputil.ReverseProxy {
 		} else {
 			log.Printf("[multicluster] proxy %s: %v", name, err)
 		}
+		if isNavigation(r) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusBadGateway)
+			fmt.Fprint(w, `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>集群实例不可用</title><p>集群实例暂时不可用。<a href="/clusters">打开集群管理</a></p></html>`)
+			return
+		}
 		http.Error(w, "cluster instance unavailable: "+err.Error(), http.StatusBadGateway)
 	}
-	g.proxies[c.name] = proxy
+	g.proxies[c.name] = childProxy{instance: c, proxy: proxy}
 	return proxy
+}
+
+const ackTerwayHubbleDocsURL = "https://help.aliyun.com/zh/ack/ack-managed-and-ack-dedicated/user-guide/implement-network-observability-by-using-ack-terway-and-cilium-hubble?scm=20140722.S_help%40%40%E6%96%87%E6%A1%A3%40%40259791._.ID_help%40%40%E6%96%87%E6%A1%A3%40%40259791-RL_Hubble-LOC_doc%7EUND%7Eab-OR_ser-PAR1_6a0b3f8717968345845515473d009c-V_4-PAR3_o-RE_new5-P0_0-P1_0&spm=a2c4g.11186623.help-search.i10"
+
+func isTrafficSourcesRead(r *http.Request) bool {
+	if r == nil || r.Method != http.MethodGet {
+		return false
+	}
+	_, apiPath, ok := splitClusterAPIPath(r.URL.Path)
+	return ok && apiPath == "/api/traffic/sources"
+}
+
+func (g *gateway) hasTerway(parent context.Context, c *child) bool {
+	client, err := g.sup.kubeClient(ClusterRecord{Name: c.name, Context: c.context, Kubeconfig: c.kubeconfig})
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+	// ACK 的共享 ENI、独占 ENI 和旧版 Terway；不据版本号或节点云厂商猜 CNI。
+	daemonSets := client.AppsV1().DaemonSets("kube-system")
+	for _, name := range []string{"terway-eniip", "terway-eni", "terway"} {
+		if ds, err := daemonSets.Get(ctx, name, metav1.GetOptions{}); err == nil && ds.DeletionTimestamp == nil {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+	}
+	return false
+}
+
+// 只补充已通过网关集群访问校验的流量来源响应；不返回 DaemonSet 内容，也不改变流量来源的连接或权限。
+func (g *gateway) injectTerwayTrafficAdvice(resp *http.Response, c *child) error {
+	if resp.StatusCode != http.StatusOK || !isTrafficSourcesRead(resp.Request) || resp.Body == nil {
+		return nil
+	}
+	if enc := resp.Header.Get("Content-Encoding"); enc != "" && enc != "identity" {
+		return nil
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		resp.ContentLength = int64(len(body))
+		resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	}()
+
+	var sources traffic.SourcesResponse
+	var doc, cluster map[string]json.RawMessage
+	if json.Unmarshal(body, &sources) != nil || json.Unmarshal(body, &doc) != nil ||
+		json.Unmarshal(doc["cluster"], &cluster) != nil || cluster == nil {
+		return nil
+	}
+	if sources.Cluster.CNI != "terway" && !g.hasTerway(resp.Request.Context(), c) {
+		return nil
+	}
+	cluster["cni"] = json.RawMessage(`"terway"`)
+	cluster["dataplaneV2"] = json.RawMessage(`false`)
+	if doc["cluster"], err = json.Marshal(cluster); err != nil {
+		return err
+	}
+
+	if terwayNeedsHubbleAdvice(sources) {
+		recommendation := traffic.Recommendation{
+			Name:    "ack-terway-hubble",
+			Reason:  "In the ACK console, go to Applications → Helm and install ack-terway-hubble from the app marketplace. Check the Terway network mode requirements in the documentation first.",
+			DocsURL: ackTerwayHubbleDocsURL,
+		}
+		if doc["recommended"], err = json.Marshal(recommendation); err != nil {
+			return err
+		}
+	} else if sources.Active == "" {
+		for _, source := range sources.Detected {
+			if source.Name == "hubble" && source.Status == "not_found" {
+				delete(doc, "recommended") // 保留上游的已安装但不可用诊断。
+				break
+			}
+		}
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	body = out
+	resp.Header.Del("ETag")
+	return nil
+}
+
+func terwayNeedsHubbleAdvice(sources traffic.SourcesResponse) bool {
+	if sources.Active != "" {
+		return false
+	}
+	for _, source := range sources.Detected {
+		if source.Status == "available" || source.Name == "hubble" {
+			return false // 已有来源，或 Hubble 已安装 / 检测失败，不能断言缺失。
+		}
+	}
+	return true
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -232,7 +348,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// notice lists every cluster so the user can browse them (each opens
 		// its own no-access notice) rather than hitting a dead end.
 		if len(g.sup.status()) > 0 {
-			if session := pkgauth.ParseSessionCookie(r, g.secret); session != nil && session.User != nil {
+			if session := g.browserSession(r); session != nil && session.User != nil {
 				g.renderClusterNotice(w, session.User.Username,
 					"没有可访问的集群",
 					"你的账号当前没有任何集群的命名空间授权。请联系管理员将你加入项目，或为你直接授予命名空间权限。下面可浏览已纳管的集群。",
@@ -240,10 +356,10 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		// Nothing adopted yet — nowhere to redirect. The setup page guides
-		// the first adoption and re-enters the redirect once one lands.
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprint(w, setupHTML)
+		// 没有可跳转的实例时仍可纳管和移除集群。
+		serveClusterManagementPage(w, r)
+	case path == "/clusters":
+		serveClusterManagementPage(w, r)
 	case path == "/api/child-params/catalog":
 		g.handleChildParamCatalog(w, r)
 	case path == "/api/clusters":
@@ -318,9 +434,11 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/auth/login" && g.login != nil:
 		g.login.HandleLogin(w, r)
 	case path == "/auth/callback" && g.login != nil:
-		g.login.HandleCallback(w, r)
+		g.handleLoginCallback(w, r)
 	case path == "/auth/logout" && g.login != nil:
 		g.login.HandleLogout(w, r)
+	case strings.HasPrefix(path, gatewayAssetPrefix):
+		g.frontend.serveAsset(w, r)
 	case strings.HasPrefix(path, "/c/"):
 		g.serveCluster(w, r, path)
 	default:
@@ -348,6 +466,11 @@ func (g *gateway) serveCluster(w http.ResponseWriter, r *http.Request, path stri
 	}
 	// /c/<name> without a trailing slash would break relative asset URLs in
 	// the child's index.html.
+	if privateNodeAPI(strings.TrimPrefix(path, c.base)) {
+		http.NotFound(w, r)
+		return
+	}
+	stripPrivateNodeHeaders(r.Header)
 	if path == "/c/"+name {
 		http.Redirect(w, r, path+"/", http.StatusMovedPermanently)
 		return
@@ -361,28 +484,25 @@ func (g *gateway) serveCluster(w http.ResponseWriter, r *http.Request, path stri
 		return
 	}
 
-	// Personal access tokens authenticate the data plane only: a valid PAT
-	// resolves to its issuing user; otherwise the browser session cookie is
-	// required. Bootstrap stays session-only — a machine credential must not
-	// be able to claim a fresh gateway's ownership.
-	var session *pkgauth.Session
-	user := g.patUser(r)
+	user, session := g.authenticate(r, true)
 	if user == nil {
-		session = pkgauth.ParseSessionCookie(r, g.secret)
-		if session == nil || session.User == nil {
-			g.unauthenticated(w, r)
-			return
-		}
-		user = session.User
-		// The first authenticated request on a fresh install owns the gateway.
-		g.maybeBootstrap(user.Username)
+		g.unauthenticated(w, r)
+		return
 	}
-	// Reconcile group-derived project memberships (cached; sso_sync.go).
-	g.syncSSOIdentity(user)
+	if session != nil {
+		g.maybeSlide(w, r, session)
+	}
 	// Cluster visibility gate: super admins reach everything, everyone else
 	// needs at least one grant (project or direct) on this cluster.
 	if !g.canAccessCluster(user.Username, name) {
-		g.forbiddenCluster(w, r, name)
+		g.forbiddenCluster(w, r, name, user.Username)
+		return
+	}
+	if c.removing.Load() {
+		http.Error(w, "cluster removal in progress", http.StatusServiceUnavailable)
+		return
+	}
+	if g.interceptHelmRepositoryWrite(w, r, c) || g.interceptProjectNodeAction(w, r, c, user) || g.interceptAssignedNodeRead(w, r, c, user) {
 		return
 	}
 	// Switch-time consistency self-heal: entering a cluster reconciles its
@@ -393,6 +513,10 @@ func (g *gateway) serveCluster(w http.ResponseWriter, r *http.Request, path stri
 	// requests skip it via the cache.
 	if isNavigation(r) && path == "/c/"+name+"/" {
 		g.sup.reconcileClusterOnSwitchAsync(name)
+	}
+	if g.frontend != nil && isGatewayFrontendNavigation(r, strings.TrimPrefix(path, c.base)) {
+		g.frontend.serveIndex(w, r)
+		return
 	}
 	// Connection retry is a process-level operator action: it rebuilds the
 	// child's informer cache and drops every user's exec/port-forward
@@ -416,11 +540,11 @@ func (g *gateway) serveCluster(w http.ResponseWriter, r *http.Request, path stri
 	if g.interceptProductionWrite(w, r, c, user) {
 		return
 	}
-	if session != nil {
-		g.maybeSlide(w, r, session)
-	}
 	injectIdentity(r, user)
 	stripSessionCookies(r)
+	if g.interceptCronHPADelete(w, r, c, user) {
+		return
+	}
 	// Complete field removals that the child's server-side apply cannot do:
 	// a field owned by an old full-object Update ledger survives SSA omission.
 	// Runs after identity injection so the captured proxy calls carry the
@@ -428,13 +552,21 @@ func (g *gateway) serveCluster(w http.ResponseWriter, r *http.Request, path stri
 	if g.interceptStuckFieldWrite(w, r, c) {
 		return
 	}
-	g.proxyFor(c).ServeHTTP(w, r)
-}
-
-func (g *gateway) maybeSlide(w http.ResponseWriter, r *http.Request, session *pkgauth.Session) {
-	if g.cookieTTL > 0 {
-		maybeSlideSession(w, r, session, g.secret, g.cookieTTL)
+	if g.interceptAssignedMCP(w, r, c, user) {
+		return
 	}
+	if r.Method == http.MethodPost && helmRepoRefreshPath(strings.TrimPrefix(path, c.base)) {
+		if !c.helmReposMu.TryLock() {
+			writeHelmRepoError(w, http.StatusConflict, "Another repository operation is in progress. Try again.")
+			return
+		}
+		defer c.helmReposMu.Unlock()
+		if c.removing.Load() || g.sup.find(c.name) != c {
+			writeHelmRepoError(w, http.StatusConflict, "The managed cluster changed. Reload the page and try again.")
+			return
+		}
+	}
+	g.proxyFor(c).ServeHTTP(w, r)
 }
 
 // landingTarget picks the cluster the gateway root should drop the user into:
@@ -445,12 +577,14 @@ func (g *gateway) maybeSlide(w http.ResponseWriter, r *http.Request, session *pk
 // without a session the old behavior stands — the child bounces to login.
 func (g *gateway) landingTarget(r *http.Request) string {
 	var username string
-	if session := pkgauth.ParseSessionCookie(r, g.secret); session != nil && session.User != nil {
+	if session := g.browserSession(r); session != nil && session.User != nil {
 		username = session.User.Username
 	}
-	if c, err := r.Cookie(lastClusterCookie); err == nil && g.sup.find(c.Value) != nil &&
-		(username == "" || g.canAccessCluster(username, c.Value)) {
-		return "/c/" + c.Value + "/"
+	if cookie, err := r.Cookie(lastClusterCookie); err == nil {
+		if c := g.sup.find(cookie.Value); c != nil && !c.removing.Load() &&
+			(username == "" || g.canAccessCluster(username, c.name)) {
+			return c.base + "/"
+		}
 	}
 	for _, c := range g.sup.status() {
 		name, _ := c["name"].(string)
@@ -486,14 +620,19 @@ func (g *gateway) unauthenticated(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// setupHTML is the gateway's own first-run page, served at "/" only while
-// nothing is adopted (no child exists yet to render the React app). It mirrors
-// Settings → Multi-Cluster: paste a kubeconfig, name the cluster, adopt. After
-// a successful adopt it polls readiness and only enters the instance once the
-// child is up — the 201 merely means the config was persisted. The same poll
-// lands here automatically when a cluster is adopted from another session.
-// Mutations go through the same /api/clusters contract (session + same-origin),
-// so an expired session bounces to the gateway login.
+func serveClusterManagementPage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method == http.MethodGet {
+		fmt.Fprint(w, setupHTML)
+	}
+}
+
+// setupHTML 由网关直接提供，不依赖集群实例。管理 API 仍负责校验会话、管理员权限和同源请求。
 const setupHTML = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -508,6 +647,7 @@ const setupHTML = `<!DOCTYPE html>
   .wrap { width:min(640px, 92vw); padding:48px 0; }
   h1 { font-size:22px; margin:0 0 4px; }
   p.sub { color:#8b949e; margin:0 0 24px; font-size:13px; }
+  a { color:#58a6ff; }
   label { display:block; margin-bottom:14px; }
   label span { display:block; font-size:12px; color:#8b949e; margin-bottom:5px; }
   input, textarea { width:100%; padding:8px 10px; border:1px solid #30363d; border-radius:8px;
@@ -521,13 +661,23 @@ const setupHTML = `<!DOCTYPE html>
   button:disabled { opacity:.5; cursor:default; }
   .err { color:#f85149; font-size:12px; min-height:18px; margin:0 0 10px; white-space:pre-wrap; }
   .status { color:#3fb950; font-size:12px; min-height:18px; margin:0 0 10px; }
+  .warning { color:#d29922; font-size:12px; }
   .hint { color:#8b949e; font-size:12px; margin-top:22px; }
+  #managed-list { list-style:none; padding:0; }
+  #managed-list li { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 0; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>Radar Multi-Cluster</h1>
-  <p class="sub">还没有纳管任何集群。粘贴 kubeconfig 并命名，添加第一个集群——网关会将其存入 PostgreSQL，启动专属 Radar 实例并共享你的登录会话。</p>
+  <h1>Radar 集群管理</h1>
+  <p class="sub"><a href="/auth/login">登录网关</a>后，管理员可以在这里查看或移除离线集群。新增纳管前，网关会检查集群连接和读取 RoleBinding 的权限。</p>
+  <section aria-label="已纳管集群">
+    <h2>已纳管集群</h2>
+    <p class="sub" id="managed-status" role="status">加载中…</p>
+    <ul id="managed-list"></ul>
+    <p class="warning" id="managed-warning" role="status"></p>
+    <p class="err" id="managed-error" role="alert"></p>
+  </section>
   <form id="adopt">
     <div class="row">
       <label><span>集群名称（小写字母 / 数字 / 连字符，将成为 /c/&lt;名称&gt;/ 路径）</span>
@@ -537,11 +687,11 @@ const setupHTML = `<!DOCTYPE html>
     </div>
     <label><span>Kubeconfig</span>
       <textarea id="kubeconfig" placeholder="apiVersion: v1&#10;kind: Config&#10;clusters: …" spellcheck="false"></textarea></label>
-    <p class="err" id="err"></p>
-    <p class="status" id="status"></p>
+    <p class="err" id="err" role="alert"></p>
+    <p class="status" id="status" role="status"></p>
     <button id="submit" type="submit">纳管集群</button>
   </form>
-  <p class="hint">操作权限仍由各集群自身的 RBAC 决定。纳管后可在任意实例的 设置 → 多集群 中继续添加或移除集群。</p>
+  <p class="hint">首次安装请先用离线 CLI <code>multicluster admins add &lt;username&gt;</code> 预置管理员。纳管后可在任意实例的 设置 → 多集群 中继续添加或移除集群。</p>
 </div>
 <script>
 const $ = id => document.getElementById(id);
@@ -550,6 +700,82 @@ const NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 // Set once an adopt succeeds: the poll below then waits for that child to
 // report ready before entering it (spawning takes a few seconds).
 let adopted = null, waited = 0;
+const removing = new Set();
+async function removeCluster(name) {
+  let res = await fetch('/api/clusters/' + encodeURIComponent(name), {
+    method: 'DELETE', headers: { Prefer: 'respond-async' },
+  });
+  if (res.status === 202) {
+    const receipt = res.headers.get('Location');
+    if (!receipt) throw new Error('无法读取移除结果，请刷新集群列表。');
+    do {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      res = await fetch(receipt);
+    } while (res.status === 202);
+  }
+  if (res.status === 401) { location.assign('/auth/login'); return null; }
+  if (!res.ok) throw new Error((await res.text()).trim() || '移除失败');
+  return res.json();
+}
+async function loadManagedClusters() {
+  const status = $('managed-status');
+  try {
+    const res = await fetch('/api/clusters?managed=1');
+    if (res.status === 401) { status.textContent = '请先登录网关。'; return; }
+    if (res.status === 403) { status.textContent = '仅网关管理员可以管理集群。'; return; }
+    if (!res.ok) throw new Error('读取集群列表失败');
+    const rows = await res.json();
+    $('managed-list').replaceChildren();
+    status.textContent = rows.length ? '' : '还没有纳管任何集群。';
+    for (const row of rows) {
+      const item = document.createElement('li');
+      const info = document.createElement('span');
+      if (row.ready && row.url) {
+        const link = document.createElement('a');
+        link.href = row.url;
+        link.textContent = row.name;
+        info.append(link);
+      } else {
+        info.textContent = row.name;
+      }
+      if (row.removing) info.append(' · 待清理');
+      else if (!row.ready) info.append(' · 实例未就绪');
+      const remove = document.createElement('button');
+      const label = row.removing ? '重试卸载' : '移除';
+      remove.disabled = removing.has(row.name);
+      remove.textContent = remove.disabled ? '移除中…' : label;
+      remove.addEventListener('click', async () => {
+        if (!window.confirm('确认' + label + ' ' + row.name + '？这会停止实例并删除 Radar 保存的历史记录。')) return;
+        removing.add(row.name);
+        if (adopted === row.name) {
+          adopted = null;
+          $('status').textContent = '';
+          $('submit').disabled = false;
+        }
+        remove.disabled = true;
+        remove.textContent = '移除中…';
+        $('managed-error').textContent = '';
+        try {
+          const result = await removeCluster(row.name);
+          if (!result) return;
+          if (result.rbacCleanupIncomplete) {
+            $('managed-warning').textContent = row.name + ' 已解除纳管，但未能清理全部集群内权限。';
+          }
+        } catch (e) {
+          $('managed-error').textContent = String(e);
+        } finally {
+          removing.delete(row.name);
+          await loadManagedClusters();
+        }
+      });
+      item.append(info, remove);
+      $('managed-list').append(item);
+    }
+  } catch (e) {
+    status.textContent = '无法加载集群列表，请刷新重试。';
+  }
+}
+loadManagedClusters();
 $('adopt').addEventListener('submit', async ev => {
   ev.preventDefault();
   const name = $('name').value.trim();
@@ -559,6 +785,7 @@ $('adopt').addEventListener('submit', async ev => {
   if (!NAME_RE.test(name)) { err.textContent = '名称只能用小写字母、数字和连字符。'; return; }
   if (!kubeconfig.trim()) { err.textContent = '请粘贴该集群的 kubeconfig。'; return; }
   $('submit').disabled = true;
+  $('status').textContent = '正在检查集群连接…';
   try {
     const res = await fetch('/api/clusters', {
       method: 'POST', credentials: 'same-origin',
@@ -569,17 +796,23 @@ $('adopt').addEventListener('submit', async ev => {
     if (!res.ok) { err.textContent = (await res.text()).trim() || ('纳管失败: ' + res.status); return; }
     const created = await res.json();
     adopted = created.name;
+    waited = 0;
     $('status').textContent = '已纳管 ' + adopted + '，正在启动实例，就绪后自动进入…';
+    await loadManagedClusters();
   } catch (e) {
     err.textContent = String(e);
   } finally {
-    if (!adopted) $('submit').disabled = false;
+    if (!adopted) {
+      $('submit').disabled = false;
+      $('status').textContent = '';
+    }
   }
 });
 // Readiness poll: enter the adopted cluster once its child is up; a cluster
 // adopted elsewhere (another tab/session) lands here the same way. Never
 // enters a still-starting instance — the proxy would only answer 502.
 setInterval(async () => {
+  if (removing.size || (location.pathname === '/clusters' && !adopted)) return;
   try {
     const clusters = await (await fetch('/api/clusters')).json();
     if (!Array.isArray(clusters) || clusters.length === 0) return;

@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-
-	pkgauth "github.com/skyhook-io/radar/pkg/auth"
 )
 
 // Super-admin management API, consumed by Settings → Multi-Cluster:
@@ -19,47 +17,21 @@ import (
 //	DELETE /api/admins/<name>→ revoke one (never the last)
 //	GET    /api/admins/me    → {"username", "admin"} for UI gating
 //
-// The roster lives in radar_mc_admins. The first authenticated request on a
-// fresh install bootstraps its caller as the sole admin (maybeBootstrap);
-// every roster change signals the background watch loop to reconcile the
-// cluster-admin bindings (admin_rbac.go) — the API never waits on the K8s API.
-
-// maybeBootstrap registers the caller as super admin while the table is
-// empty. The atomic flag keeps the hot path off the database once the
-// question is settled; a store error leaves it unset so the next request
-// retries.
-func (g *gateway) maybeBootstrap(username string) {
-	if g.bootstrapped.Load() {
-		return
-	}
-	ok, err := g.sup.repo.BootstrapAdmin(username)
-	if err != nil {
-		log.Printf("[multicluster] admin bootstrap: %v", err)
-		return
-	}
-	g.bootstrapped.Store(true)
-	if ok {
-		log.Printf("[multicluster] %s registered as the first super admin", username)
-		g.sup.requestRBACReconcile()
-	}
-}
+// 首位超管必须通过离线 admins CLI 显式预置。后续权限变更由后台对账。
 
 func (g *gateway) handleAdminMe(w http.ResponseWriter, r *http.Request) {
-	session := pkgauth.ParseSessionCookie(r, g.secret)
-	if session == nil || session.User == nil {
-		g.unauthenticated(w, r)
+	user := g.tokenSession(w, r)
+	if user == nil {
 		return
 	}
-	g.maybeBootstrap(session.User.Username)
-	g.syncSSOIdentity(session.User)
-	isAdmin, err := g.sup.repo.IsAdmin(session.User.Username)
+	isAdmin, err := g.sup.repo.IsAdmin(user.Username)
 	if err != nil {
 		http.Error(w, "admin check failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"username": session.User.Username,
+		"username": user.Username,
 		"admin":    isAdmin,
 	})
 }

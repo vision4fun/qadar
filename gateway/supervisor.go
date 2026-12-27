@@ -3,18 +3,23 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
@@ -25,12 +30,15 @@ import (
 // created and destroyed at runtime by the management API; the supervisor
 // keeps each one running (with crash backoff) until it is removed.
 type child struct {
-	name    string
-	port    int
-	base    string // URL prefix the child serves under, /c/<name>
-	dir     string // per-child state dir (kubeconfig, HOME)
-	context string // resolved kubeconfig context (timeline cluster_context)
-	cmdArgs []string
+	timelineDSN string
+	timelineID  string
+	removing    atomic.Bool
+	name        string
+	port        int
+	base        string // URL prefix the child serves under, /c/<name>
+	dir         string // per-child state dir (kubeconfig, HOME)
+	context     string // resolved kubeconfig context (timeline cluster_context)
+	cmdArgs     []string
 
 	kubeconfig       string // stored kubeconfig content, immutable after spawn
 	prometheusURL    string // manual metrics endpoint, "" = auto-discovery
@@ -50,11 +58,16 @@ type child struct {
 	// are updated in place under mu — a policy change must not restart it.
 	production    bool
 	confirmPolicy string
+	// opsPSAExempt mirrors ClusterRecord.OpsPSAExempt for status reporting;
+	// the RBAC sync itself reads the stored record. Gateway-side, updated in
+	// place under mu like the write-protection flags (no child restart).
+	opsPSAExempt bool
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	ready   bool
-	stopped bool
+	helmReposMu sync.Mutex
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	ready       bool
+	stopped     bool
 
 	cancel context.CancelFunc // stops this child's supervise loop
 	done   chan struct{}      // closed when the supervise loop has exited
@@ -64,9 +77,10 @@ type child struct {
 // Membership is persisted through repo before a child is spawned, so a
 // gateway restart resumes exactly the managed set.
 type supervisor struct {
-	cfg    *Config
-	repo   clusterRepo
-	client *http.Client
+	lifecycleMu sync.Mutex
+	cfg         *Config
+	repo        clusterRepo
+	client      *http.Client
 	// kubeClient builds the per-cluster clientset used for admin RBAC sync
 	// (admin_rbac.go); tests swap in a fake.
 	kubeClient func(rec ClusterRecord) (kubernetes.Interface, error)
@@ -123,6 +137,7 @@ func newSupervisor(cfg *Config, repo clusterRepo) *supervisor {
 // run restores the persisted cluster set, supervises it, and on shutdown
 // stops every child and waits for the loops to exit.
 func (s *supervisor) run(ctx context.Context) {
+	s.lifecycleMu.Lock()
 	s.mu.Lock()
 	s.ctx = ctx
 	s.mu.Unlock()
@@ -136,9 +151,9 @@ func (s *supervisor) run(ctx context.Context) {
 			log.Printf("[multicluster] restore cluster %s: %v", rec.Name, err)
 		}
 	}
+	s.lifecycleMu.Unlock()
 	// Reconcile gateway-managed RBAC on boot: grants may have drifted while
 	// the gateway was down (or a previous sync failed best-effort).
-	s.syncAllClusterRBAC()
 	s.watchAdminRoster(ctx)
 
 	s.mu.Lock()
@@ -160,6 +175,7 @@ func (s *supervisor) run(ctx context.Context) {
 // reconcile here is idempotent.
 func (s *supervisor) watchAdminRoster(ctx context.Context) {
 	lastKey, _ := s.repo.GrantsFingerprint()
+	s.syncAllClusterRBAC()
 	ticker := time.NewTicker(s.adminWatchInterval)
 	defer ticker.Stop()
 	reconcile := time.NewTicker(s.adminReconcileInterval)
@@ -176,8 +192,8 @@ func (s *supervisor) watchAdminRoster(ctx context.Context) {
 		case <-s.rbacReconcileReq:
 			// Prompt reconcile requested by a request path (SSO membership
 			// change) that must not block on the K8s API itself.
-			s.syncAllClusterRBAC()
 			lastKey, _ = s.repo.GrantsFingerprint()
+			s.syncAllClusterRBAC()
 		case <-ticker.C:
 			key, err := s.repo.GrantsFingerprint()
 			if err != nil {
@@ -313,13 +329,66 @@ func (s *supervisor) setAdminSyncPending(name string, pending bool) {
 	}
 }
 
-// addCluster validates, persists, then spawns. Persistence comes first so a
-// crash between the two leaves a record the next boot resumes (or the user
-// can delete), never an orphan process. Optional launch-parameter overrides
-// (childparams.go catalog, already normalized by the API layer) are stored
-// before the spawn so the very first process start carries them — adoption
-// configures parameters in one step, no restart afterwards.
-func (s *supervisor) addCluster(rec ClusterRecord, params ...map[string]string) error {
+const adoptionProbeTimeout = 5 * time.Second
+
+type adoptionProbeError string
+
+func (e adoptionProbeError) Error() string { return string(e) }
+
+const (
+	adoptionInvalidClient adoptionProbeError = "Could not build a Kubernetes client from this kubeconfig."
+	adoptionUnauthorized  adoptionProbeError = "Kubernetes rejected the kubeconfig credentials (401)."
+	adoptionForbidden     adoptionProbeError = "The kubeconfig must allow listing RoleBindings across all namespaces (403)."
+	adoptionUnreachable   adoptionProbeError = "Could not verify the Kubernetes API. Check the server address, network, and TLS configuration."
+	adoptionTimedOut      adoptionProbeError = "Kubernetes connection check timed out."
+)
+
+func (s *supervisor) probeClusterAdoption(ctx context.Context, rec ClusterRecord) error {
+	ctx, cancel := context.WithTimeout(ctx, adoptionProbeTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// client-go 的 exec 凭据插件不一定响应请求取消，因此独立等待只读探测结果。
+	result := make(chan error, 1)
+	go func() {
+		client, err := s.kubeClient(rec)
+		if err != nil {
+			result <- adoptionInvalidClient
+			return
+		}
+		_, err = client.RbacV1().RoleBindings("").List(ctx, metav1.ListOptions{
+			LabelSelector: managedByLabel + "=" + managedByValue,
+			Limit:         1,
+		})
+		result <- err
+	}()
+	var err error
+	select {
+	case err = <-result:
+	case <-ctx.Done():
+	}
+	// 不向浏览器回显上游错误原文，以免泄露凭据或本地路径。
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
+		return adoptionTimedOut
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case err == nil:
+		return nil
+	case errors.Is(err, adoptionInvalidClient):
+		return adoptionInvalidClient
+	case apierrors.IsUnauthorized(err):
+		return adoptionUnauthorized
+	case apierrors.IsForbidden(err):
+		return adoptionForbidden
+	default:
+		return adoptionUnreachable
+	}
+}
+
+// 纳管先校验并探测，再持久化记录和启动参数，最后启动子进程。
+func (s *supervisor) addCluster(ctx context.Context, rec ClusterRecord, params ...map[string]string) error {
 	if err := validateCluster(rec.Name, rec.Kubeconfig, rec.Context); err != nil {
 		return err
 	}
@@ -333,12 +402,26 @@ func (s *supervisor) addCluster(rec ClusterRecord, params ...map[string]string) 
 	if err := validateConfirmPolicy(rec.Production, rec.ConfirmPolicy); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	_, exists := s.children[rec.Name]
-	s.mu.Unlock()
-	if exists {
+	if s.find(rec.Name) != nil {
 		return fmt.Errorf("cluster %q already exists", rec.Name)
 	}
+	if err := s.probeClusterAdoption(ctx, rec); err != nil {
+		return err
+	}
+
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.find(rec.Name) != nil {
+		return fmt.Errorf("cluster %q already exists", rec.Name)
+	}
+	id, err := newTimelineID()
+	if err != nil {
+		return err
+	}
+	rec.TimelineID = id
 	if err := s.repo.AddCluster(rec); err != nil {
 		return err
 	}
@@ -354,7 +437,7 @@ func (s *supervisor) addCluster(rec ClusterRecord, params ...map[string]string) 
 	}
 	// Grant every registered super admin cluster-admin in the new cluster,
 	// and apply any namespace grants that already reference it.
-	s.syncClusterRBAC(rec)
+	s.syncClusterRBACLocked(rec)
 	return nil
 }
 
@@ -365,6 +448,8 @@ func (s *supervisor) addCluster(rec ClusterRecord, params ...map[string]string) 
 // connections. The record is updated first so a crash mid-restart resumes
 // the new config.
 func (s *supervisor) updateCluster(rec ClusterRecord) error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
 	if strings.TrimSpace(rec.Kubeconfig) == "" {
 		return fmt.Errorf("kubeconfig is required")
 	}
@@ -381,8 +466,11 @@ func (s *supervisor) updateCluster(rec ClusterRecord) error {
 	s.mu.Lock()
 	c := s.children[rec.Name]
 	s.mu.Unlock()
-	if c == nil {
+	if c == nil || c.timelineID != rec.TimelineID {
 		return fmt.Errorf("unknown cluster: %s", rec.Name)
+	}
+	if c.removing.Load() || rec.Removing {
+		return fmt.Errorf("cluster removal in progress: %s", rec.Name)
 	}
 	// Resolve the effective context to decide whether the launch
 	// configuration actually changed ("" means the kubeconfig default).
@@ -416,6 +504,7 @@ func (s *supervisor) updateCluster(rec ClusterRecord) error {
 		c.mu.Lock()
 		c.production = rec.Production
 		c.confirmPolicy = rec.ConfirmPolicy
+		c.opsPSAExempt = rec.OpsPSAExempt
 		c.mu.Unlock()
 		return nil
 	}
@@ -437,7 +526,7 @@ func (s *supervisor) restartChild(c *child, rec ClusterRecord) error {
 	select {
 	case <-c.done:
 	case <-time.After(15 * time.Second):
-		log.Printf("[multicluster] child %s did not stop within 15s; restarting anyway", rec.Name)
+		return fmt.Errorf("child %s did not stop before restart", rec.Name)
 	}
 	s.mu.Lock()
 	delete(s.children, rec.Name)
@@ -449,11 +538,16 @@ func (s *supervisor) restartChild(c *child, rec ClusterRecord) error {
 // restarts the child only when the effective launch flags actually change.
 // An unchanged PUT still persists (idempotent) but never drops connections.
 func (s *supervisor) applyChildParams(rec ClusterRecord, params map[string]string) error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
 	s.mu.Lock()
 	c := s.children[rec.Name]
 	s.mu.Unlock()
-	if c == nil {
+	if c == nil || c.timelineID != rec.TimelineID {
 		return fmt.Errorf("unknown cluster: %s", rec.Name)
+	}
+	if c.removing.Load() || rec.Removing {
+		return fmt.Errorf("cluster removal in progress: %s", rec.Name)
 	}
 	if err := s.repo.SetClusterParams(rec.Name, params); err != nil {
 		return err
@@ -468,54 +562,82 @@ func (s *supervisor) applyChildParams(rec ClusterRecord, params map[string]strin
 	return nil
 }
 
-// removeCluster stops the child, deletes the record and its timeline
-// history, and wipes its state dir.
-func (s *supervisor) removeCluster(name string) error {
+var errClusterNotFound = errors.New("unknown cluster")
+
+func (s *supervisor) clusterForRemoval(name string) (ClusterRecord, error) {
+	recs, err := s.repo.ListClusters()
+	if err != nil {
+		return ClusterRecord{}, err
+	}
+	for _, rec := range recs {
+		if rec.Name == name {
+			return rec, nil
+		}
+	}
+	return ClusterRecord{}, fmt.Errorf("%w: %s", errClusterNotFound, name)
+}
+
+func (s *supervisor) removeCluster(name string) (bool, error) {
+	return s.removeClusterMatching(name, nil)
+}
+
+// removeClusterMatching 串行化停子进程、清理 RBAC 和删除本地状态。
+// 后台任务必须核对纳管代次，不能移除排队期间重新纳管的同名集群。
+func (s *supervisor) removeClusterMatching(name string, timelineID *string) (rbacCleanupIncomplete bool, err error) {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	rec, err := s.clusterForRemoval(name)
+	if err != nil {
+		return false, err
+	}
+	if timelineID != nil && rec.TimelineID != *timelineID {
+		return false, fmt.Errorf("%w: %s (management record changed)", errClusterNotFound, name)
+	}
+	if err := s.repo.MarkClusterRemoving(name); err != nil {
+		return false, err
+	}
 	s.mu.Lock()
 	c := s.children[name]
 	if c != nil {
-		delete(s.children, name)
+		c.removing.Store(true)
 	}
 	s.mu.Unlock()
-	if c == nil {
-		return fmt.Errorf("unknown cluster: %s", name)
-	}
-	c.cancel()
-	select {
-	case <-c.done:
-	case <-time.After(15 * time.Second):
-		log.Printf("[multicluster] child %s did not stop within 15s; removing anyway", name)
-	}
-	// Revoke the gateway-managed grants while the record (kubeconfig) still
-	// exists.
-	if recs, err := s.repo.ListClusters(); err == nil {
-		for _, rec := range recs {
-			if rec.Name == name {
-				s.cleanupClusterRBAC(rec)
-				break
-			}
+	if c != nil {
+		c.cancel()
+		select {
+		case <-c.done:
+		case <-time.After(15 * time.Second):
+			return false, fmt.Errorf("child %s did not stop; cleanup not attempted", name)
 		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), removalRBACTimeout)
+	cleanupErr := s.cleanupClusterRBAC(ctx, rec)
+	cancel()
+	if cleanupErr != nil {
+		log.Printf("[multicluster] RBAC cleanup incomplete for %s: %v; continuing local removal", name, cleanupErr)
+	}
+	if err := os.RemoveAll(filepath.Join(s.cfg.StateDir, name)); err != nil {
+		return false, fmt.Errorf("remove state dir for %s: %w", name, err)
 	}
 	if err := s.repo.DeleteCluster(name); err != nil {
-		return err
+		return false, err
 	}
+	s.mu.Lock()
+	delete(s.children, name)
+	delete(s.rbacSwitchAt, name)
+	s.mu.Unlock()
 	s.setAdminSyncPending(name, false)
-	if pg, ok := s.repo.(*pgStore); ok {
-		if err := pg.cleanupTimeline(c.context); err != nil {
-			log.Printf("[multicluster] cleanup timeline for %s: %v", name, err)
-		}
-	}
-	if err := os.RemoveAll(c.dir); err != nil {
-		log.Printf("[multicluster] remove state dir for %s: %v", name, err)
-	}
 	log.Printf("[multicluster] cluster %s removed", name)
-	return nil
+	return cleanupErr != nil, nil
 }
 
 // spawn starts one child from a persisted record. The caller holds no lock.
 // keepPort > 0 reuses a port freed by a stopped child (configuration update);
 // 0 allocates a fresh one (adoption, boot restore).
 func (s *supervisor) spawn(rec ClusterRecord, keepPort int) error {
+	if rec.Removing {
+		return nil
+	}
 	// Legacy records may predate the confirm default; production always
 	// carries protection from here on.
 	rec.ConfirmPolicy = normalizeConfirmPolicy(rec.Production, rec.ConfirmPolicy)
@@ -599,9 +721,25 @@ func (s *supervisor) spawn(rec ClusterRecord, keepPort int) error {
 		return fmt.Errorf("cluster %s: child parameters: %w", rec.Name, err)
 	}
 	args = append(args, childParamArgs(storedParams)...)
+	var childDSN string
+	if pg, ok := s.repo.(*pgStore); ok && s.cfg.PostgresDSN != "" {
+		schema, err := timelineSchema(rec.TimelineID)
+		if err != nil {
+			return err
+		}
+		childDSN, err = timelineChildDSN(s.cfg.PostgresDSN, schema)
+		if err != nil {
+			return err
+		}
+		if err := pg.ensureTimelineSchema(schema); err != nil {
+			return fmt.Errorf("create cluster timeline schema: %w", err)
+		}
+	}
 	childCtx, cancel := context.WithCancel(s.ctx)
 	c := &child{
-		name: rec.Name, port: port, base: base, dir: dir, context: contextName,
+		timelineDSN: childDSN,
+		timelineID:  rec.TimelineID,
+		name:        rec.Name, port: port, base: base, dir: dir, context: contextName,
 		kubeconfig:              rec.Kubeconfig,
 		prometheusURL:           rec.PrometheusURL,
 		prometheusHeader:        rec.PrometheusHeader,
@@ -609,7 +747,8 @@ func (s *supervisor) spawn(rec ClusterRecord, keepPort int) error {
 		prometheusClusterLabel:  rec.PrometheusClusterLabel,
 		childParams:             storedParams,
 		production:              rec.Production, confirmPolicy: rec.ConfirmPolicy,
-		cmdArgs: args, cancel: cancel, done: make(chan struct{}),
+		opsPSAExempt: rec.OpsPSAExempt,
+		cmdArgs:      args, cancel: cancel, done: make(chan struct{}),
 	}
 	s.children[rec.Name] = c
 	s.wg.Add(1)
@@ -619,6 +758,23 @@ func (s *supervisor) spawn(rec ClusterRecord, keepPort int) error {
 		s.supervise(childCtx, c)
 	}()
 	return nil
+}
+
+func timelineChildDSN(dsn, schema string) (string, error) {
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			return "", fmt.Errorf("invalid PostgreSQL URL")
+		}
+		params, err := url.ParseQuery(u.RawQuery)
+		if err != nil {
+			return "", fmt.Errorf("invalid PostgreSQL URL parameters")
+		}
+		params.Set("search_path", schema)
+		u.RawQuery = params.Encode()
+		return u.String(), nil
+	}
+	return strings.TrimSpace(dsn) + " search_path=" + schema, nil
 }
 
 // allocPortLocked finds a free loopback port from ChildPortBase upward,
@@ -701,8 +857,10 @@ func (s *supervisor) supervise(ctx context.Context, c *child) {
 // share writable state. The timeline DSN rides the same env Radar itself reads.
 func (s *supervisor) childEnv(c *child) []string {
 	env := append(os.Environ(), "HOME="+filepath.Join(c.dir, "home"))
-	if s.cfg.PostgresDSN != "" {
-		env = append(env, "RADAR_TIMELINE_POSTGRES_DSN="+s.cfg.PostgresDSN)
+	config, cache := c.helmRepoPaths()
+	env = append(env, "HELM_REPOSITORY_CONFIG="+config, "HELM_REPOSITORY_CACHE="+cache)
+	if c.timelineDSN != "" {
+		env = append(env, "RADAR_TIMELINE_POSTGRES_DSN="+c.timelineDSN)
 	}
 	if c.prometheusHeader != "" {
 		// Credentials stay out of argv (ps-visible); Radar resolves the
@@ -828,8 +986,47 @@ func (w *childLogWriter) flush() {
 	}
 }
 
-// status reports each child for the root redirect, the top-bar switcher and
-// the Settings management list.
+// managementStatus 以数据库为准，仅用匹配的子进程补充运行状态。
+// 不获取 lifecycleMu：后台 RBAC 对账持锁访问 Kubernetes，不能阻塞管理列表。
+func (s *supervisor) managementStatus() ([]map[string]any, error) {
+	recs, err := s.repo.ListClusters()
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(recs, func(i, j int) bool { return recs[i].Name < recs[j].Name })
+	out := make([]map[string]any, 0, len(recs))
+	for _, rec := range recs {
+		row := map[string]any{
+			"name": rec.Name, "ready": false, "context": rec.Context,
+			"removing": rec.Removing, "unavailable": true,
+			"prometheusUrl":           rec.PrometheusURL,
+			"prometheusAuth":          rec.PrometheusHeader != "",
+			"prometheusSingleCluster": rec.PrometheusSingleCluster,
+			"prometheusClusterLabel":  rec.PrometheusClusterLabel,
+			"production":              rec.Production,
+			"confirmPolicy":           normalizeConfirmPolicy(rec.Production, rec.ConfirmPolicy),
+			"opsPsaExempt":            rec.OpsPSAExempt,
+		}
+		if c := s.find(rec.Name); c != nil && c.timelineID == rec.TimelineID && !rec.Removing {
+			if c.removing.Load() {
+				row["removing"] = true
+			} else {
+				c.mu.Lock()
+				row["ready"] = c.ready && !c.stopped
+				c.mu.Unlock()
+				row["unavailable"] = false
+				row["url"] = c.base + "/"
+				if rec.Context == "" {
+					row["context"] = c.context
+				}
+			}
+		}
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+// status reports live children for navigation, excluding any being removed.
 func (s *supervisor) status() []map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -841,9 +1038,13 @@ func (s *supervisor) status() []map[string]any {
 	out := make([]map[string]any, 0, len(names))
 	for _, name := range names {
 		c := s.children[name]
+		if c.removing.Load() {
+			continue
+		}
 		c.mu.Lock()
 		ready := c.ready
 		production, confirmPolicy := c.production, c.confirmPolicy
+		opsPSAExempt := c.opsPSAExempt
 		c.mu.Unlock()
 		out = append(out, map[string]any{
 			"name":    c.name,
@@ -863,6 +1064,9 @@ func (s *supervisor) status() []map[string]any {
 			// frontend needs them to gate the confirmation/approval UX.
 			"production":    production,
 			"confirmPolicy": confirmPolicy,
+			// Operator security posture; handleListClusters strips it for
+			// non-admins (the gated-ops badge comes from grant responses).
+			"opsPsaExempt": opsPSAExempt,
 		})
 	}
 	return out

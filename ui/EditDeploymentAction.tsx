@@ -12,19 +12,22 @@ import { useState } from 'react'
 import { Pencil } from 'lucide-react'
 import yaml from 'yaml'
 import { ActionConfirmDialog, ConfirmDialog } from '@skyhook-io/k8s-ui'
+import type { YamlPreviewResponse } from '@radar-web/api/client'
 import { useConnection } from '@radar-web/context/ConnectionContext'
+import type { ResourceRef } from '@radar-web/types'
 import { CreateResourceDialog } from '@radar-web/components/shared/CreateResourceDialog'
 import {
   deploymentKept, editIssue, formFromDeployment, mergeDeployment, type DeploymentForm,
 } from './deploymentForm'
 import { DeploymentFormBody } from './DeploymentFormBody'
-import { useWorkloadTarget } from './workloadTarget'
+import { CHECKING_REPLICA_SCALERS, useReplicaScaling, useWorkloadTarget } from './workloadTarget'
 
-export function EditDeploymentAction({ data, namespace, name }: {
+export function EditDeploymentAction({ data, namespace, name, scalers }: {
   /** The live workload object; the button renders for apps/v1 Deployments/StatefulSets, workloadRef Rollouts and inline Rollouts. */
   data: any
   namespace: string
   name: string
+  scalers?: ResourceRef[]
 }) {
   const [open, setOpen] = useState(false)
   const { target, viaRollout } = useWorkloadTarget(data, namespace)
@@ -43,16 +46,17 @@ export function EditDeploymentAction({ data, namespace, name }: {
       <Pencil className="w-3.5 h-3.5" />
       Edit
     </button>
-    {open && <EditDeploymentDialog data={target} kind={kind} viaRollout={viaRollout} namespace={namespace} name={target?.metadata?.name ?? name} onClose={() => setOpen(false)} />}
+    {open && <EditDeploymentDialog data={target} kind={kind} viaRollout={viaRollout} namespace={namespace} name={target?.metadata?.name ?? name} scalers={viaRollout ? undefined : scalers} onClose={() => setOpen(false)} />}
   </>
 }
 
-function EditDeploymentDialog({ data, kind, viaRollout, namespace, name, onClose }: {
+function EditDeploymentDialog({ data, kind, viaRollout, namespace, name, scalers, onClose }: {
   data: any
   kind: 'Deployment' | 'StatefulSet' | 'Rollout'
   viaRollout: boolean
   namespace: string
   name: string
+  scalers?: ResourceRef[]
   onClose: () => void
 }) {
   const { connection } = useConnection()
@@ -64,26 +68,92 @@ function EditDeploymentDialog({ data, kind, viaRollout, namespace, name, onClose
   const [containerIndex, setContainerIndex] = useState(0)
   const [manifest, setManifest] = useState<string | null>(null)
   const [manifestForm, setManifestForm] = useState<DeploymentForm | null>(null)
+  const [generatedManifest, setGeneratedManifest] = useState<string | null>(null)
   const [editing, setEditing] = useState(false)
   const [replace, setReplace] = useState(false)
   const contextChanged = context !== connection.context
   const kept = deploymentKept(base)
-  const issue = editIssue(base, form)
-
-  const generate = (from: DeploymentForm) => yaml.stringify(mergeDeployment(base, from))
-  const review = () => {
-    if (manifest !== null && manifestForm !== null) {
-      if (JSON.stringify(form) === JSON.stringify(manifestForm)) { setEditing(true); return }
-      if (manifest !== generate(manifestForm)) { setReplace(true); return }
-    }
-    setManifest(generate(form))
+  const replicaScaling = useReplicaScaling(data, namespace, scalers)
+  const replicasManaged = Boolean(replicaScaling.scalers)
+  const currentReplicas = String(data.spec?.replicas ?? 1)
+  const issue = replicaScaling.checking ? CHECKING_REPLICA_SCALERS : editIssue(base, replicasManaged ? { ...form, replicas: currentReplicas } : form)
+  const buildManifest = (from: DeploymentForm) => yaml.stringify(mergeDeployment(base, from, {
+    omitReplicas: replicasManaged || Number(from.replicas) === (base.spec?.replicas ?? 1),
+  }))
+  const replaceManifest = () => {
+    const next = buildManifest(form)
+    setManifest(next)
+    setGeneratedManifest(next)
     setManifestForm(form)
     setEditing(true)
   }
+  const review = () => {
+    if (issue) return
+    if (manifest !== null && manifestForm !== null && manifest !== generatedManifest) {
+      if (JSON.stringify(form) === JSON.stringify(manifestForm)) { setEditing(true); return }
+      setReplace(true)
+      return
+    }
+    replaceManifest()
+  }
+  const matches = (doc: { kind?: string; name?: string; namespace?: string; apiVersion?: string }) =>
+    doc.kind === kind && doc.name === name && (!doc.namespace || doc.namespace === namespace)
+    && (!doc.apiVersion || doc.apiVersion.split('/')[0] === base.apiVersion.split('/')[0])
+  const targetReplicasIn = (draft: string) => yaml.parseAllDocuments(draft).flatMap((document) => {
+    if (document.errors.length) return [] // 语法错误由原 YAML 编辑器呈现。
+    const obj = document.toJS()
+    if (!matches({ kind: obj?.kind, name: obj?.metadata?.name, namespace: obj?.metadata?.namespace, apiVersion: obj?.apiVersion })) return []
+    return [{ document, hasReplicas: Boolean(obj.spec && Object.hasOwn(obj.spec, 'replicas')) }]
+  })
+  const validateManifest = (draft: string) => {
+    if (replicaScaling.checking) throw new Error(CHECKING_REPLICA_SCALERS)
+    if (replicasManaged && targetReplicasIn(draft).some(({ hasReplicas }) => hasReplicas)) {
+      throw new Error('Remove spec.replicas from the manifest. Manage replicas on the autoscaling resource instead.')
+    }
+  }
+  const validatePreview = ({ documents }: Pick<YamlPreviewResponse, 'documents'>, draft: string, preserveReplicas = false): string | undefined => {
+    const targets = targetReplicasIn(draft)
+    const previews = documents.filter(matches)
+    const mustPreserve = preserveReplicas || targets.some(({ hasReplicas }) => !hasReplicas)
+    const unverifiable = replicasManaged
+      ? 'Cannot verify that this edit leaves autoscaled replicas unchanged.'
+      : 'Cannot verify that this edit leaves replicas unchanged.'
+    if (mustPreserve && previews.length !== targets.length) throw new Error(unverifiable)
+    for (const doc of previews) {
+      if (doc.status === 'rejected') {
+        // 只转换单独的 /scale 副本归属冲突，其它错误仍由原审查界面呈现。
+        if (!mustPreserve && !replicasManaged && /Apply failed with 1 conflict: conflict with "[^"\r\n]+" with subresource "scale"[^\r\n]*: \.spec\.replicas\s*$/.test(doc.error ?? '')) {
+          throw new Error('Kubernetes rejected the replica change because another field manager owns spec.replicas. Use the workload’s Scale action to change replicas.')
+        }
+        continue
+      }
+      if (!mustPreserve) continue
+      if (doc.status !== 'accepted' || doc.action !== 'update' || !doc.baselineYaml || !doc.predictedYaml || !doc.reviewedResourceVersion) {
+        throw new Error(unverifiable)
+      }
+      const baseline = yaml.parse(doc.baselineYaml)?.spec?.replicas
+      const predicted = yaml.parse(doc.predictedYaml)?.spec?.replicas
+      if (baseline === predicted) continue
+      if (replicasManaged) {
+        throw new Error('This edit would change autoscaled replicas. Wait for the autoscaler to take over replicas, then review again.')
+      }
+      // Radar 独占该字段时，省略可能让 SSA 将其重置。仅对未手改的清单补回
+      // dry-run 基线值，再重新预览；提交仍绑定第二次审查的资源版本。
+      const target = targets[0]
+      if (!preserveReplicas && draft === generatedManifest && documents.length === 1 && target && !target.hasReplicas
+        && Number.isInteger(baseline) && baseline >= 0) {
+        target.document.setIn(['spec', 'replicas'], baseline)
+        return target.document.toString()
+      }
+      throw new Error('This edit would change replicas. Review again with the current replica count in the manifest.')
+    }
+  }
+  // 校验回调由网关构建时注入的 CreateResourceDialog 适配层消费。
+  const manifestGuards = { validateManifest, validatePreview }
   const set = (patch: Partial<DeploymentForm>) => setForm({ ...form, ...patch })
 
   if (contextChanged) return <ActionConfirmDialog open onClose={onClose} onConfirm={() => {}} title={`Update ${kind}`} subject={{ kind, namespace, name }} context={context || undefined} effect="The Kubernetes context changed." confirmLabel="Review manifest" disabledReason="Close this dialog and start again in the current context." />
-  if (replace) return <ConfirmDialog open onClose={() => setReplace(false)} onConfirm={() => { setManifest(generate(form)); setManifestForm(form); setReplace(false); setEditing(true) }} variant="warning" showWarning={false} title="Replace the current manifest?" message="Rebuilding uses your setup choices and discards the edited YAML." confirmLabel="Replace manifest" cancelLabel="Keep editing setup" />
+  if (replace) return <ConfirmDialog open onClose={() => setReplace(false)} onConfirm={() => { if (!issue) { setReplace(false); replaceManifest() } }} variant="warning" showWarning={false} title="Replace the current manifest?" message="Rebuilding uses your setup choices and discards the edited YAML." confirmLabel="Replace manifest" cancelLabel="Keep editing setup" />
   if (editing && manifest !== null) return <CreateResourceDialog
     open
     onClose={onClose}
@@ -92,6 +162,7 @@ function EditDeploymentDialog({ data, kind, viaRollout, namespace, name, onClose
     initialYaml={manifest}
     initialMode="apply"
     lockMode
+    {...manifestGuards}
     title={`Update ${kind}`}
     onCreated={() => onClose()}
   />
@@ -121,6 +192,7 @@ function EditDeploymentDialog({ data, kind, viaRollout, namespace, name, onClose
       idPrefix="gw-edit-deployment"
       kept={kept}
       workloadKind={kind}
+      replicaLock={replicaScaling.reason ? { value: currentReplicas, reason: replicaScaling.reason } : undefined}
     />
   </ActionConfirmDialog>
 }

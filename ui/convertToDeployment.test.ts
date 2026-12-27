@@ -225,7 +225,7 @@ const oldRS: any = {
 }
 function setupWithRS() {
   const base = setup()
-  const state = base.state as any
+  const state = Object.assign(base.state, { replicaSets: [] as Array<{ metadata?: { name?: string; [key: string]: unknown }; [key: string]: unknown }> })
   state.replicaSets = [oldRS]
   state.apply = async (args: any) => {
     const parsed = yaml.parse(args.yaml)

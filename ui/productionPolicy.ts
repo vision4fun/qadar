@@ -2,7 +2,7 @@
 // 即 confirm（不再提供直写档），reviewed apply 落地前须本人二次确认。
 // 策略读自网关根 API /api/clusters（与 GatewayClustersSettings 同一数据
 // 源，独立 query key 防常驻 tabpanel 间串缓存）；存量空策略兜底为
-// confirm。dual 档由服务端拦截，前端无需在此处理。
+// confirm。dual 档由服务端拦截（批量按钮常显，apply 时按实时策略拒绝）。
 // 独立 Radar（无 /c/<name> 前缀）查询不启用，零请求。
 import { useCallback, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'

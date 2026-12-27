@@ -218,7 +218,7 @@ describe('formFromDeployment + mergeDeployment round-trip', () => {
     expect(out.spec.template.spec.containers[0].volumeMounts).toEqual([{ name: 'scratch', mountPath: '/scratch' }])
   })
 
-  it('converts quantities to ACK units only when the round-trip is exact', () => {
+  it('pre-fills exact quantities in the form units but preserves their original representation', () => {
     const data = liveFromForm(valid())
     const container = data.spec.template.spec.containers[0]
     container.resources = { limits: { cpu: '1500m', memory: '1Gi', 'ephemeral-storage': '2Gi' }, requests: { cpu: '250m', memory: '512Mi' } }
@@ -228,17 +228,31 @@ describe('formFromDeployment + mergeDeployment round-trip', () => {
     expect(form.containers[0].ephLimit).toBe('2')
     expect(form.containers[0].cpuRequest).toBe('0.25')
     const out = merge(data, form)
-    // 1Gi normalizes to the equal quantity 1024Mi in the form's MiB unit.
-    expect(out.spec.template.spec.containers[0].resources).toEqual({
-      limits: { cpu: '1500m', memory: '1024Mi', 'ephemeral-storage': '2Gi' },
-      requests: { cpu: '250m', memory: '512Mi' },
-    })
+    expect(out.spec.template.spec.containers[0].resources).toEqual(container.resources)
     // Odd quantities keep the whole resources block untouched.
     container.resources = { limits: { cpu: '1e3', memory: '512Mi' } }
     expect(deploymentKept(data).containers[0].resources).toBe(true)
     const keptForm = formFromDeployment(data)
     expect(keptForm.containers[0].cpuLimit).toBe('')
     expect(merge(data, keptForm).spec.template.spec.containers[0].resources).toEqual(container.resources)
+  })
+
+  it('only writes the quantities changed in the form, including additions and removals', () => {
+    const data = liveFromForm(valid())
+    const container = data.spec.template.spec.containers[0]
+    container.resources = {
+      limits: { cpu: '2', memory: '2Gi', 'ephemeral-storage': '2048Mi', 'example.com/device': '1' },
+      requests: { cpu: 1, memory: '1Gi' },
+    }
+    const form = formFromDeployment(data)
+    form.containers[0].cpuLimit = '1.5'
+    form.containers[0].memRequest = ''
+    form.containers[0].ephRequest = '1'
+    expect(editIssue(data, form)).toBeUndefined()
+    expect(merge(data, form).spec.template.spec.containers[0].resources).toEqual({
+      limits: { cpu: '1500m', memory: '2Gi', 'ephemeral-storage': '2048Mi', 'example.com/device': '1' },
+      requests: { cpu: 1, 'ephemeral-storage': '1Gi' },
+    })
   })
 
   it('round-trips the TZ environment variable and preserves sidecar restartPolicy', () => {

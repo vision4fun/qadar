@@ -35,8 +35,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	pkgauth "github.com/skyhook-io/radar/pkg/auth"
 )
 
 // acrRegionRE keeps the derived endpoint inside cr.<region>.aliyuncs.com —
@@ -289,9 +287,8 @@ type acrPickerAccess struct {
 // same-named PUBLIC namespaces they may pick from. Writes errors itself.
 func (g *gateway) acrPickerScope(w http.ResponseWriter, r *http.Request) (acrPickerAccess, bool) {
 	var acc acrPickerAccess
-	session := pkgauth.ParseSessionCookie(r, g.secret)
-	if session == nil || session.User == nil {
-		g.unauthenticated(w, r)
+	user := g.tokenSession(w, r)
+	if user == nil {
 		return acc, false
 	}
 	cluster := r.URL.Query().Get("cluster")
@@ -305,14 +302,14 @@ func (g *gateway) acrPickerScope(w http.ResponseWriter, r *http.Request) (acrPic
 		return acc, false
 	}
 	acc.cfg = cfg
-	isAdmin, err := g.sup.repo.IsAdmin(session.User.Username)
+	isAdmin, err := g.sup.repo.IsAdmin(user.Username)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return acc, false
 	}
 	acc.isAdmin = isAdmin
 	if !isAdmin {
-		names, err := g.acrProjectNames(session.User.Username, cluster)
+		names, err := g.acrProjectNames(user.Username, cluster)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return acc, false

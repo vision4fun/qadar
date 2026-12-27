@@ -14,7 +14,10 @@ let calls: { url: string; method: string; body?: string }[]
 
 // Routes by URL: the management API lives at the origin root, not under any
 // cluster base path — the component must fetch '/api/clusters' verbatim.
-function stubFetch(clusters: unknown = [{ name: 'alpha', url: '/c/alpha/', ready: true, context: 'ctx-one' }]) {
+function stubFetch(
+  clusters: unknown = [{ name: 'alpha', url: '/c/alpha/', ready: true, context: 'ctx-one' }],
+  adopt = () => Promise.resolve(new Response('{"name":"beta"}', { status: 201 })),
+) {
   // Stored child-param overrides: PUT persists, the follow-up GET reflects
   // them so the panel re-renders the saved state after a restart.
   let childParamOverrides: Record<string, string> = {}
@@ -23,8 +26,8 @@ function stubFetch(clusters: unknown = [{ name: 'alpha', url: '/c/alpha/', ready
     vi.fn(async (url: string, init?: RequestInit) => {
       const method = init?.method ?? 'GET'
       calls.push({ url, method, body: init?.body as string | undefined })
-      if (url === '/api/clusters' && method === 'GET') return Response.json(clusters)
-      if (url === '/api/clusters' && method === 'POST') return new Response('{"name":"beta"}', { status: 201 })
+      if (url === '/api/clusters?managed=1' && method === 'GET') return Response.json(clusters)
+      if (url === '/api/clusters' && method === 'POST') return adopt()
       if (url === '/api/clusters/alpha' && method === 'DELETE') return Response.json({ removed: 'alpha' })
       if (url === '/api/clusters/alpha' && method === 'PATCH') return Response.json({ name: 'alpha', ready: false })
       if (url === '/api/child-params/catalog' && method === 'GET') {
@@ -136,13 +139,17 @@ async function selectMode(value: string, index = 0) {
   })
 }
 
-// The auto-discovery switch: inside the edit panel the production switch
-// renders first (index 0) and Prometheus auto-discovery second (index 1);
-// the adopt form now carries the same pair (production 0, Prometheus 1).
-async function toggleAuto(index = 0) {
-  const el = [...container.querySelectorAll('[role="switch"]')][index] as HTMLButtonElement
-  if (!el) throw new Error('auto-discovery switch not found')
-  await act(async () => el.click())
+const prometheusSwitch = 'Auto-discover Prometheus'
+const psaSwitch = 'Require PodSecurity for ops'
+
+function switchByName(label: string): HTMLButtonElement {
+  const el = container.querySelector<HTMLButtonElement>(`button[role="switch"][aria-label="${label}"]`)
+  if (!el) throw new Error(`switch not found: ${label}`)
+  return el
+}
+
+async function toggleSwitch(label: string) {
+  await act(async () => switchByName(label).click())
 }
 
 // Bool launch parameters render as a checkbox keyed by the catalog label.
@@ -173,7 +180,7 @@ describe('GatewayClustersSettings', () => {
   it('lists managed clusters from the gateway root API', async () => {
     stubFetch()
     await render()
-    expect(calls.some((c) => c.url === '/api/clusters' && c.method === 'GET')).toBe(true)
+    expect(calls.some((c) => c.url === '/api/clusters?managed=1' && c.method === 'GET')).toBe(true)
     expect(container.textContent).toContain('alpha')
     expect(container.textContent).toContain('context: ctx-one')
   })
@@ -197,8 +204,28 @@ describe('GatewayClustersSettings', () => {
     expect(JSON.parse(post?.body ?? '{}')).toEqual({
       name: 'beta', kubeconfig: 'kind: Config', context: 'ctx-two',
       prometheusUrl: '', prometheusHeader: '',
-      production: false, confirmPolicy: '', params: {},
+      production: false, confirmPolicy: '', opsPsaExempt: false, params: {},
     })
+  })
+
+  it('shows the preflight rejection and keeps the adoption form available for retry', async () => {
+    let respond!: (response: Response) => void
+    stubFetch(undefined, () => new Promise<Response>(resolve => { respond = resolve }))
+    await render()
+    await openAdoptForm()
+    await type(inputByPlaceholder('prod-eu'), 'beta')
+    await type(inputByPlaceholder('my-context'), 'ctx-two')
+    await type(kubeconfigInput(), 'kind: Config')
+    await click('Adopt cluster')
+    expect(button('Checking cluster connection…').disabled).toBe(true)
+
+    const message = 'The kubeconfig must allow listing RoleBindings across all namespaces (403).'
+    await act(async () => respond(new Response(message, { status: 422 })))
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(message)
+    expect(inputByPlaceholder('prod-eu').value).toBe('beta')
+    expect(inputByPlaceholder('my-context').value).toBe('ctx-two')
+    expect(kubeconfigInput().value).toBe('kind: Config')
+    expect(button('Adopt cluster').disabled).toBe(false)
   })
 
   it('adopts a cluster with an optional Prometheus connection', async () => {
@@ -207,8 +234,8 @@ describe('GatewayClustersSettings', () => {
     await openAdoptForm()
     // Auto-discovery is on by default: the manual form stays hidden.
     expect(promUrlInputs()).toHaveLength(0)
-    expect(([...container.querySelectorAll('[role="switch"]')][1] as HTMLButtonElement).getAttribute('aria-checked')).toBe('true')
-    await toggleAuto(1)
+    expect(switchByName(prometheusSwitch).getAttribute('aria-checked')).toBe('true')
+    await toggleSwitch(prometheusSwitch)
     await type(inputByPlaceholder('prod-eu'), 'beta')
     await type(kubeconfigInput(), 'kind: Config')
     await type(inputByPlaceholder('http://prometheus-server.monitoring:80'), 'http://prom.remote:9090')
@@ -226,7 +253,7 @@ describe('GatewayClustersSettings', () => {
     stubFetch()
     await render()
     await openAdoptForm()
-    await toggleAuto(1)
+    await toggleSwitch(prometheusSwitch)
     await type(inputByPlaceholder('prod-eu'), 'beta')
     await type(kubeconfigInput(), 'kind: Config')
     await type(inputByPlaceholder('http://prometheus-server.monitoring:80'), 'http://prom.remote:9090')
@@ -245,7 +272,7 @@ describe('GatewayClustersSettings', () => {
     stubFetch()
     await render()
     await openAdoptForm()
-    await toggleAuto(1)
+    await toggleSwitch(prometheusSwitch)
     await type(inputByPlaceholder('prod-eu'), 'beta')
     await type(kubeconfigInput(), 'kind: Config')
     await type(inputByPlaceholder('http://prometheus-server.monitoring:80'), 'http://prom.remote:9090')
@@ -261,7 +288,7 @@ describe('GatewayClustersSettings', () => {
     stubFetch()
     await render()
     await openAdoptForm()
-    await toggleAuto(1)
+    await toggleSwitch(prometheusSwitch)
     await type(inputByPlaceholder('prod-eu'), 'beta')
     await type(kubeconfigInput(), 'kind: Config')
     await type(inputByPlaceholder('http://prometheus-server.monitoring:80'), 'https://prom.aliyuncs.com')
@@ -285,7 +312,7 @@ describe('GatewayClustersSettings', () => {
     stubFetch()
     await render()
     await openAdoptForm()
-    await toggleAuto(1)
+    await toggleSwitch(prometheusSwitch)
     await type(inputByPlaceholder('prod-eu'), 'beta')
     await type(kubeconfigInput(), 'kind: Config')
     await type(inputByPlaceholder('http://prometheus-server.monitoring:80'), 'https://prom.aliyuncs.com')
@@ -344,6 +371,55 @@ describe('GatewayClustersSettings', () => {
     expect(del?.url).toBe('/api/clusters/alpha')
   })
 
+  it('shows a cluster without an instance and keeps removal available', async () => {
+    stubFetch([{ name: 'alpha', ready: false, unavailable: true }])
+    await render()
+    expect(container.textContent).toContain('Instance unavailable')
+    expect(container.querySelector('a[href="/clusters"]')).not.toBeNull()
+    expect(container.querySelector('a[href="/c/alpha/"]')).toBeNull()
+    await clickAria('Remove alpha')
+    expect(calls.some((c) => c.method === 'DELETE')).toBe(false)
+    await click('Remove')
+    expect(calls.find((c) => c.method === 'DELETE')?.url).toBe('/api/clusters/alpha')
+  })
+
+  it('polls the removal receipt and keeps the remote cleanup warning after the row disappears', async () => {
+    const receipt = '/api/clusters?managed=1&removal=offline-id'
+    let removed = false
+    let polls = 0
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === '/api/clusters?managed=1') return Response.json(removed ? [] : [{ name: 'alpha', ready: false, unavailable: true }])
+      if (url === '/api/clusters/alpha' && init?.method === 'DELETE') {
+        return new Response(null, { status: 202, headers: { Location: receipt } })
+      }
+      if (url === receipt) {
+        if (++polls === 1) return new Response(null, { status: 202 })
+        removed = true
+        return Response.json({ removed: 'alpha', rbacCleanupIncomplete: true })
+      }
+      return new Response('unexpected', { status: 500 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await render()
+    vi.useFakeTimers()
+    try {
+      await clickAria('Remove alpha')
+      await click('Remove')
+      expect(fetchMock).toHaveBeenCalledWith('/api/clusters/alpha', expect.objectContaining({ headers: { Prefer: 'respond-async' } }))
+      expect(container.textContent).toContain('Removing…')
+      expect(container.querySelector('[role="alert"]')).toBeNull()
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+      expect(polls).toBe(1)
+      expect(container.textContent).toContain('Removing…')
+      await act(async () => { await vi.advanceTimersByTimeAsync(1100) })
+      expect(polls).toBe(2)
+      expect(container.textContent).toContain('Unmanaged, but not all in-cluster permissions could be cleaned up.')
+      expect(container.querySelector('li')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   // Removing the cluster this instance serves must not strand the tab on a
   // dead /c/<name>/ path: hop to a survivor, or the setup page when empty.
   function stubRemoveCurrent(initial: { name: string; url: string; ready: boolean }[]) {
@@ -354,7 +430,7 @@ describe('GatewayClustersSettings', () => {
       'fetch',
       vi.fn(async (url: string, init?: RequestInit) => {
         const method = init?.method ?? 'GET'
-        if (url === '/api/clusters' && method === 'GET') return Response.json(list)
+        if ((url === '/api/clusters?managed=1' || url === '/api/clusters') && method === 'GET') return Response.json(list)
         if (url === '/api/clusters/alpha' && method === 'DELETE') {
           list = list.filter((c) => c.name !== 'alpha')
           return Response.json({ removed: 'alpha' })
@@ -433,7 +509,7 @@ describe('GatewayClustersSettings', () => {
 
     // Back to auto-discovery via the switch: URL and credential both clear.
     await clickAria('Edit metrics connection for alpha')
-    await toggleAuto(1)
+    await toggleSwitch(prometheusSwitch)
     await click('Save & restart')
     patch = calls.filter((c) => c.method === 'PATCH').pop()
     expect(JSON.parse(patch?.body ?? '{}')).toEqual({ prometheusUrl: '', prometheusHeader: '' })
@@ -445,10 +521,9 @@ describe('GatewayClustersSettings', () => {
     expect(container.textContent).toContain('metrics: auto')
     await clickAria('Edit metrics connection for alpha')
     // No stored URL: the panel opens in auto mode with the form hidden.
-    // Switch order in the edit panel: production (0), Prometheus auto (1).
-    expect(([...container.querySelectorAll('[role="switch"]')][1] as HTMLButtonElement).getAttribute('aria-checked')).toBe('true')
+    expect(switchByName(prometheusSwitch).getAttribute('aria-checked')).toBe('true')
     expect(promUrlInputs()).toHaveLength(0)
-    await toggleAuto(1)
+    await toggleSwitch(prometheusSwitch)
     await type(editInputs().header, 'Basic x')
     await click('Save & restart')
     expect(container.textContent).toContain('Enter a Prometheus URL, or switch auto-discovery back on.')
@@ -459,13 +534,62 @@ describe('GatewayClustersSettings', () => {
     stubFetch([{ name: 'alpha', url: '/c/alpha/', ready: true, prometheusUrl: 'http://old:9090', prometheusAuth: true }])
     await render()
     await clickAria('Edit metrics connection for alpha')
-    // Stored URL opens the panel in manual mode (Prometheus switch is index 1).
-    expect(([...container.querySelectorAll('[role="switch"]')][1] as HTMLButtonElement).getAttribute('aria-checked')).toBe('false')
-    await toggleAuto(1)
+    // Stored URL opens the panel in manual mode.
+    expect(switchByName(prometheusSwitch).getAttribute('aria-checked')).toBe('false')
+    await toggleSwitch(prometheusSwitch)
     expect(promUrlInputs()).toHaveLength(0)
     await click('Save & restart')
     const patch = calls.find((c) => c.method === 'PATCH')
     expect(JSON.parse(patch?.body ?? '{}')).toEqual({ prometheusUrl: '', prometheusHeader: '' })
+  })
+
+  it('keeps the ops PSA gate independent of the removed project Node Debug setting', async () => {
+    stubFetch()
+    await render()
+    await openAdoptForm()
+    expect(container.querySelector('[aria-label="Allow project ops node Debug"]')).toBeNull()
+    expect(switchByName(psaSwitch).getAttribute('aria-checked')).toBe('true')
+    await type(inputByPlaceholder('prod-eu'), 'beta')
+    await type(kubeconfigInput(), 'kind: Config')
+    await click('Adopt cluster')
+    const body = JSON.parse(calls.find(c => c.method === 'POST')?.body ?? '{}')
+    expect(body).not.toHaveProperty('projectNodeDebug')
+    expect(body.opsPsaExempt).toBe(false)
+  })
+
+  // The ops PodSecurity gate defaults to on and is stored as an exemption.
+  it('relaxes the ops PodSecurity gate via a minimal PATCH', async () => {
+    stubFetch()
+    await render()
+    await clickAria('Edit metrics connection for alpha')
+    expect(switchByName(psaSwitch).getAttribute('aria-checked')).toBe('true')
+    await toggleSwitch(psaSwitch)
+    await click('Save & restart')
+    const patch = calls.find((c) => c.method === 'PATCH')
+    expect(JSON.parse(patch?.body ?? '{}')).toEqual({ prometheusUrl: '', prometheusHeader: '', opsPsaExempt: true })
+  })
+
+  it('re-enforces the ops PodSecurity gate for an exempt cluster', async () => {
+    stubFetch([{ name: 'alpha', url: '/c/alpha/', ready: true, opsPsaExempt: true }])
+    await render()
+    await clickAria('Edit metrics connection for alpha')
+    expect(switchByName(psaSwitch).getAttribute('aria-checked')).toBe('false')
+    await toggleSwitch(psaSwitch)
+    await click('Save & restart')
+    const patch = calls.find((c) => c.method === 'PATCH')
+    expect(JSON.parse(patch?.body ?? '{}')).toEqual({ prometheusUrl: '', prometheusHeader: '', opsPsaExempt: false })
+  })
+
+  it('adopts a cluster with the ops PodSecurity gate relaxed in one step', async () => {
+    stubFetch()
+    await render()
+    await openAdoptForm()
+    await toggleSwitch(psaSwitch)
+    await type(inputByPlaceholder('prod-eu'), 'beta')
+    await type(kubeconfigInput(), 'kind: Config')
+    await click('Adopt cluster')
+    const post = calls.find((c) => c.method === 'POST')
+    expect(JSON.parse(post?.body ?? '{}')).toMatchObject({ opsPsaExempt: true })
   })
 
   // Kubeconfig replacement: write-only like the Prometheus credential — the
@@ -554,11 +678,9 @@ describe('GatewayClustersSettings', () => {
     expect(JSON.parse(patch?.body ?? '{}')).toEqual({ prometheusUrl: 'https://other.aliyuncs.com' })
   })
 
-  // Write protection: the production switch renders before the Prometheus
-  // auto-discovery switch (index 0), and its policy select only exists while
-  // production is on.
+  // The write protection policy select only exists while production is on.
   async function toggleProduction() {
-    await toggleAuto(0)
+    await toggleSwitch('Production cluster')
   }
 
   async function selectPolicy(value: string) {
@@ -613,8 +735,7 @@ describe('GatewayClustersSettings', () => {
     await render()
     expect(container.textContent).toContain('production cluster · self confirmation')
     await clickAria('Edit metrics connection for alpha')
-    const switches = [...container.querySelectorAll('[role="switch"]')] as HTMLButtonElement[]
-    expect(switches[0].getAttribute('aria-checked')).toBe('true')
+    expect(switchByName('Production cluster').getAttribute('aria-checked')).toBe('true')
     expect((container.querySelector('select[aria-label="Confirmation policy"]') as HTMLSelectElement).value).toBe('confirm')
     await toggleProduction()
     // Policy select disappears with production off; saving clears both.
@@ -695,7 +816,7 @@ describe('GatewayClustersSettings', () => {
     stubFetch([{ name: 'alpha', url: '/c/alpha/', ready: true, prometheusUrl: 'http://old:9090', prometheusSingleCluster: true }])
     await render()
     await clickAria('Edit metrics connection for alpha')
-    await toggleAuto(1)
+    await toggleSwitch(prometheusSwitch)
     await click('Save & restart')
     const patch = calls.find((c) => c.method === 'PATCH')
     // The backend clears the assertions with the URL change itself.
@@ -712,7 +833,7 @@ describe('GatewayClustersSettings', () => {
     await act(async () => { await new Promise((r) => setTimeout(r, 10)) })
     await type(inputByPlaceholder('prod-eu'), 'beta')
     await type(kubeconfigInput(), 'kind: Config')
-    await toggleAuto(0) // production switch
+    await toggleProduction()
     const policy = container.querySelector('select[aria-label="Adopt confirmation policy"]') as HTMLSelectElement
     expect(policy.value).toBe('confirm')
     await act(async () => {
@@ -729,7 +850,7 @@ describe('GatewayClustersSettings', () => {
     expect(JSON.parse(post?.body ?? '{}')).toEqual({
       name: 'beta', kubeconfig: 'kind: Config', context: '',
       prometheusUrl: '', prometheusHeader: '',
-      production: true, confirmPolicy: 'dual',
+      production: true, confirmPolicy: 'dual', opsPsaExempt: false,
       params: { 'debug-image': 'mirror.example.com/busybox:1.36', 'disable-exec': 'true' },
     })
     // No follow-up PATCH/PUT: everything landed with the adoption.

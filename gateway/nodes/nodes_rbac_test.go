@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"reflect"
 	"testing"
 
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -10,93 +9,38 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-func TestNodeReaderRBACSync(t *testing.T) {
-	sup, repo, cs := grantTestSetup(t)
-	rec, _ := repo.ListClusters()
-	ctx := context.Background()
-
-	// No grantees: neither object is created.
-	if err := sup.syncNodeReaderBinding(rec[0]); err != nil {
-		t.Fatalf("empty sync: %v", err)
-	}
-	if _, err := cs.RbacV1().ClusterRoles().Get(ctx, nodeReaderRoleName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("role created without grantees: %v", err)
-	}
-	if _, err := cs.RbacV1().ClusterRoleBindings().Get(ctx, nodeReaderBindingName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("binding created without grantees: %v", err)
-	}
-
-	// bob holds two namespaces (one subject), carol one; root is a super
-	// admin and must never join the binding.
-	_ = repo.AddAdmin("root@example.com")
-	_ = repo.SetUserNamespace("root@example.com", "alpha", "shop", roleOps)
-	_ = repo.SetUserNamespace("bob@example.com", "alpha", "shop", roleReadonly)
-	_ = repo.SetUserNamespace("bob@example.com", "alpha", "logs", roleReadonly)
-	_ = repo.SetUserNamespace("carol@example.com", "alpha", "shop", roleOps)
-	if err := sup.syncNodeReaderBinding(rec[0]); err != nil {
-		t.Fatalf("sync: %v", err)
-	}
-	cr, err := cs.RbacV1().ClusterRoles().Get(ctx, nodeReaderRoleName, metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("role missing: %v", err)
-	}
-	if cr.Labels[managedByLabel] != managedByValue || !reflect.DeepEqual(cr.Rules, nodeReaderRules()) {
-		t.Fatalf("role = %+v", cr)
-	}
-	b, err := cs.RbacV1().ClusterRoleBindings().Get(ctx, nodeReaderBindingName, metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("binding missing: %v", err)
-	}
-	if b.Labels[managedByLabel] != managedByValue ||
-		b.RoleRef.APIGroup != rbacv1.GroupName || b.RoleRef.Kind != "ClusterRole" || b.RoleRef.Name != nodeReaderRoleName {
-		t.Fatalf("binding = %+v", b)
-	}
-	want := []rbacv1.Subject{
-		{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "bob@example.com"},
-		{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "carol@example.com"},
-	}
-	if !reflect.DeepEqual(b.Subjects, want) {
-		t.Fatalf("subjects = %+v, want %+v (deduped, sorted, admin excluded)", b.Subjects, want)
-	}
-
-	// Converged sync must not write.
-	before := len(cs.Actions())
-	if err := sup.syncNodeReaderBinding(rec[0]); err != nil {
+func TestClusterReconcileDoesNotGrantTenantNodeReads(t *testing.T) {
+	cfg := testConfig(t)
+	repo := newMemRepo()
+	rec := ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}
+	if err := repo.AddCluster(rec); err != nil {
 		t.Fatal(err)
 	}
-	for _, a := range cs.Actions()[before:] {
-		if v := a.GetVerb(); v == "create" || v == "update" || v == "delete" || v == "patch" {
-			t.Fatalf("converged sync wrote: %v", a)
+	if err := repo.AddAdmin("root@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetUserNamespace("tenant@example.com", rec.Name, "shop", roleOps); err != nil {
+		t.Fatal(err)
+	}
+	sup := newSupervisor(cfg, repo)
+	cs := fakeKube(sup)
+	sup.syncClusterRBAC(rec)
+	ctx := context.Background()
+	bindings, err := cs.RbacV1().ClusterRoleBindings().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{adminBindingName: "root@example.com", ingressClassReader: "tenant@example.com"}
+	if len(bindings.Items) != len(want) {
+		t.Fatalf("unexpected cluster-wide bindings: %+v", bindings.Items)
+	}
+	for _, binding := range bindings.Items {
+		if name := want[binding.Name]; name == "" || len(binding.Subjects) != 1 || binding.Subjects[0].Name != name {
+			t.Fatalf("unexpected cluster-wide binding: %+v", binding)
 		}
 	}
-
-	// A new grantee lands in the binding.
-	_ = repo.SetUserNamespace("dave@example.com", "alpha", "logs", roleReadonly)
-	if err := sup.syncNodeReaderBinding(rec[0]); err != nil {
-		t.Fatal(err)
-	}
-	b, _ = cs.RbacV1().ClusterRoleBindings().Get(ctx, nodeReaderBindingName, metav1.GetOptions{})
-	if len(b.Subjects) != 3 || b.Subjects[2].Name != "dave@example.com" {
-		t.Fatalf("subjects after grant = %+v", b.Subjects)
-	}
-
-	// Every grant revoked: the binding goes, the role may stay.
-	_ = repo.RemoveUserNamespace("bob@example.com", "alpha", "shop")
-	_ = repo.RemoveUserNamespace("bob@example.com", "alpha", "logs")
-	_ = repo.RemoveUserNamespace("carol@example.com", "alpha", "shop")
-	_ = repo.RemoveUserNamespace("dave@example.com", "alpha", "logs")
-	_ = repo.RemoveUserNamespace("root@example.com", "alpha", "shop")
-	if err := sup.syncNodeReaderBinding(rec[0]); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := cs.RbacV1().ClusterRoleBindings().Get(ctx, nodeReaderBindingName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("binding survived full revocation: %v", err)
-	}
-
-	// Cluster removal cleans the role too.
-	sup.cleanupNodeReaderRBAC(rec[0])
 	if _, err := cs.RbacV1().ClusterRoles().Get(ctx, nodeReaderRoleName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("role survived cleanup: %v", err)
+		t.Fatalf("expected no tenant nodes/metrics role, got %v", err)
 	}
 }
 
@@ -136,10 +80,7 @@ func TestNodeReaderRBACForeignUntouched(t *testing.T) {
 				}
 			}
 
-			// Sync reports the conflict but never touches the foreign object.
-			if err := sup.syncNodeReaderBinding(rec[0]); err == nil {
-				t.Fatal("sync accepted a foreign object")
-			}
+			sup.syncClusterRBAC(rec[0])
 			if b, err := cs.RbacV1().ClusterRoleBindings().Get(ctx, nodeReaderBindingName, metav1.GetOptions{}); err == nil {
 				if b.RoleRef.Name != "cluster-admin" || len(b.Subjects) != 1 || b.Subjects[0].Name != "someone-else" {
 					t.Fatalf("foreign binding modified: %+v", b)
@@ -153,7 +94,9 @@ func TestNodeReaderRBACForeignUntouched(t *testing.T) {
 			}
 
 			// Cleanup must not delete foreign objects either.
-			sup.cleanupNodeReaderRBAC(rec[0])
+			if err := cleanupNodeReaderRBAC(ctx, cs, rec[0].Name); err != nil {
+				t.Fatal(err)
+			}
 			if variant == "foreign-binding" || variant == "tampered-binding-roleRef" {
 				if _, err := cs.RbacV1().ClusterRoleBindings().Get(ctx, nodeReaderBindingName, metav1.GetOptions{}); err != nil {
 					t.Fatalf("cleanup deleted foreign binding: %v", err)

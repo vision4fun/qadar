@@ -95,7 +95,7 @@ describe('补丁后的「按域名」接缝形态', () => {
     expect(layout).toContain('const HOST_GROUP_PADDING = {\n  top: 78,\n  left: 12,\n  bottom: 12,\n  right: 12,\n}')
     expect(layout).toContain("'elk.spacing.nodeNode': groupingMode === 'host' ? '10' : '40',")
     expect(layout).toContain("'elk.padding': groupingMode === 'host'")
-    expect(layout).toContain('? Math.max(240, ...groupChildren.map(c => c.width)) + HOST_GROUP_PADDING.left + HOST_GROUP_PADDING.right')
+    expect(layout).toContain('? Math.max(240, ...groupChildren.map(c => c.width ?? 0)) + HOST_GROUP_PADDING.left + HOST_GROUP_PADDING.right')
     // 非 host 分组保持上游间距/内边距/最小宽不变
     expect(layout).toContain(": Math.max(500, groupKey.length * 16 + 200)")
     expect(layout).toContain(": '40',")
@@ -114,9 +114,9 @@ describe('补丁后的「按域名」接缝形态', () => {
   })
 
   it('host 模式保留单 Internet 节点，且全折叠时不隐藏边', () => {
-    expect(read('packages/k8s-ui/src/components/topology/internet-groups.ts'))
-      .toContain("if (groupMode === 'none' || groupMode === 'host') return { nodes, edges }")
     const graph = read('packages/k8s-ui/src/components/topology/TopologyGraph.tsx')
+    expect(graph).toContain('let nodes = [...topology.nodes]')
+    expect(graph).not.toContain('splitInternetByGroup')
     expect(graph).toContain("if (!hasAnyExpandedGroup && groupingMode !== 'none' && groupingMode !== 'host') {")
     // 默认级别播种与三处重置（拓扑清空 / namespace 切换 / 离开 host 模式）
     expect(graph).toContain('const levels = hostDefaultLevels(workingNodes)')

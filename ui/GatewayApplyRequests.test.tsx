@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // 首页审批卡片测试：mine/queue 拆分、approve/reject/cancel 的 API 形状、
-// failed 行重试入口、无待办/非网关形态不渲染。数据源替身按网关
+// 执行中/待核对状态、无待办/非网关形态不渲染。数据源替身按网关
 // /api/apply-requests 的真实形状返回。
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -49,7 +49,6 @@ function stubFetch(requests: unknown[] = [ownPending, reviewablePending, reviewa
       }
       if (url === '/api/apply-requests/2/approve' && method === 'POST') return Response.json({ ...reviewablePending, status: 'applied' })
       if (url === '/api/apply-requests/2/reject' && method === 'POST') return Response.json({ ...reviewablePending, status: 'rejected' })
-      if (url === '/api/apply-requests/3/approve' && method === 'POST') return Response.json({ ...reviewableFailed, status: 'applied' })
       if (url === '/api/apply-requests/1/cancel' && method === 'POST') return Response.json({ cancelled: 1 })
       return new Response('unexpected', { status: 500 })
     }),
@@ -116,8 +115,9 @@ describe('GatewayApplyRequests', () => {
     // Own pending ask offers Cancel; the reviewable one offers Approve.
     expect(buttons('Cancel')).toHaveLength(1)
     expect(buttons('Approve')).toHaveLength(1)
-    // Failed replay stays retryable, and its error is visible.
-    expect(buttons('Retry apply')).toHaveLength(1)
+    // 执行失败只展示结果，不提供再次批准入口。
+    expect(buttons('Retry apply')).toHaveLength(0)
+    expect(text).toContain('Execution follow-up')
     expect(text).toContain('child answered 409: drift')
   })
 
@@ -142,11 +142,16 @@ describe('GatewayApplyRequests', () => {
     expect(JSON.parse(post?.body ?? '{}')).toEqual({ comment: 'not during the freeze' })
   })
 
-  it('retries a failed replay via approve', async () => {
-    stubFetch()
+  it('shows executing and unknown without allowing another action', async () => {
+    stubFetch([
+      { ...ownPending, status: 'executing' },
+      { ...reviewablePending, status: 'unknown' },
+    ])
     await render()
-    await click('Retry apply')
-    expect(calls.some(c => c.url === '/api/apply-requests/3/approve' && c.method === 'POST')).toBe(true)
+    expect(container.textContent).toContain('Executing')
+    expect(container.textContent).toContain('Needs verification')
+    expect(container.textContent).toContain('Check the live resource')
+    expect(container.querySelectorAll('button')).toHaveLength(0)
   })
 
   it('cancels own pending request', async () => {

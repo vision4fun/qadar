@@ -24,19 +24,19 @@ function stubFetch(admin = false) {
       if (url === '/api/admins/me' && method === 'GET') return Response.json({ username: 'alice@example.com', admin })
       if (url === '/api/me/tokens' && method === 'GET') {
         return Response.json({ tokens: [
-          { id: 'tok1', name: 'mcp-laptop', username: 'alice@example.com', createdAt: '2026-12-01T00:00:00Z' },
+          { id: 'tok1', name: 'mcp-laptop', username: 'alice@example.com', createdAt: '2026-12-01T00:00:00Z', expiresAt: '2026-12-31T00:00:00Z' },
         ] })
       }
       if (url === '/api/me/tokens' && method === 'POST') {
         return Response.json({
-          token: { id: 'tok2', name: 'ci', username: 'alice@example.com', createdAt: '2026-12-17T00:00:00Z' },
+          token: { id: 'tok2', name: 'ci', username: 'alice@example.com', createdAt: '2026-12-17T00:00:00Z', expiresAt: '2027-01-16T00:00:00Z' },
           plaintext: 'radar_pat_secret123',
         }, { status: 201 })
       }
       if (url === '/api/me/tokens/tok1' && method === 'DELETE') return Response.json({ removed: 'tok1' })
       if (url === '/api/tokens' && method === 'GET') {
         return Response.json({ tokens: [
-          { id: 'tok1', name: 'mcp-laptop', username: 'alice@example.com', createdAt: '2026-12-01T00:00:00Z' },
+          { id: 'tok1', name: 'mcp-laptop', username: 'alice@example.com', createdAt: '2026-12-01T00:00:00Z', expiresAt: '2026-12-31T00:00:00Z' },
           { id: 'tok9', name: 'bob-ci', username: 'bob@example.com', createdAt: '2026-12-02T00:00:00Z', expiresAt: '2027-03-02T00:00:00Z' },
         ] })
       }
@@ -109,7 +109,7 @@ describe('GatewayMcpTokens', () => {
     stubFetch()
     await render()
     expect(container.textContent).toContain('mcp-laptop')
-    expect(container.textContent).toContain('No expiry')
+    expect(container.textContent).toContain('Expires')
     expect(container.textContent).toContain('Never used')
     expect(calls.some(c => c.url === '/api/me/tokens' && c.method === 'GET')).toBe(true)
   })
@@ -136,7 +136,7 @@ describe('GatewayMcpTokens', () => {
     await act(async () => { await new Promise((r) => setTimeout(r, 10)) })
 
     const post = calls.find(c => c.url === '/api/me/tokens' && c.method === 'POST')
-    expect(post?.body).toBe(JSON.stringify({ name: 'ci', expiresInDays: 0 }))
+    expect(post?.body).toBe(JSON.stringify({ name: 'ci', expiresInDays: 30 }))
     expect(container.textContent).toContain('radar_pat_secret123')
     expect(container.textContent).toContain('shown only once')
     // The config embeds the live endpoint and the Authorization header.

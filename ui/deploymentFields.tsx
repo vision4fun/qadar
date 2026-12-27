@@ -77,7 +77,7 @@ export function Field({ label, children, hint }: { label: string; children: Reac
   )
 }
 
-export function TextField({ label, value, onChange, placeholder, type, hint, id, list, suffix }: {
+export function TextField({ label, value, onChange, placeholder, type, hint, id, list, suffix, disabled, describedBy }: {
   label: string
   value: string
   onChange: (next: string) => void
@@ -88,6 +88,8 @@ export function TextField({ label, value, onChange, placeholder, type, hint, id,
   list?: string
   /** 固定在输入框末尾的单位后缀（如 GiB）。 */
   suffix?: string
+  disabled?: boolean
+  describedBy?: string
 }) {
   return (
     <Field label={label} hint={hint}>
@@ -101,6 +103,8 @@ export function TextField({ label, value, onChange, placeholder, type, hint, id,
           type={type}
           autoComplete="off"
           spellCheck={false}
+          disabled={disabled}
+          aria-describedby={describedBy}
           className={`${FIELD}${suffix ? ' pr-12' : ''}`}
         />
         {suffix && <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-theme-text-tertiary">{suffix}</span>}

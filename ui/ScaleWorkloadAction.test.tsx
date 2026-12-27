@@ -16,13 +16,22 @@ const state = vi.hoisted(() => ({
   },
   adapterSupport: 'unsupported' as 'supported' | 'unsupported' | 'unknown',
   adapterBlockedReason: undefined as string | undefined,
+  discoveryPending: false,
+  scalerLists: {} as Record<string, any[]>,
   scaleCalls: [] as any[],
   scaleError: null as any,
   previewCalls: [] as any[],
   invalidations: [] as any[],
 }))
 
+vi.mock('@radar-web/api/apiResources', () => ({
+  useAPIResources: () => ({
+    data: Object.keys(state.scalerLists).map((name) => ({ name, group: 'autoscaling.alibabacloud.com' })),
+    isPending: state.discoveryPending,
+  }),
+}))
 vi.mock('@radar-web/api/client', () => ({
+  useResources: (kind: string, _namespace: string, _group: string, options: { enabled: boolean }) => ({ data: options.enabled ? state.scalerLists[kind] : undefined }),
   useScaleWorkload: () => ({
     isPending: false,
     mutateAsync: async (args: any) => {
@@ -80,6 +89,8 @@ beforeEach(() => {
   }
   state.adapterSupport = 'unsupported'
   state.adapterBlockedReason = undefined
+  state.discoveryPending = false
+  state.scalerLists = {}
   state.scaleCalls = []
   state.scaleError = null
   state.previewCalls = []
@@ -181,6 +192,43 @@ describe('ScaleWorkloadAction gating', () => {
     await click(scale)
     expect(dialogTitle()).toBeNull()
     expect(state.scaleCalls).toHaveLength(0)
+  })
+
+  it.each([
+    ['cronhorizontalpodautoscalers', 'CronHorizontalPodAutoscaler'],
+    ['advancedhorizontalpodautoscalers', 'AdvancedHorizontalPodAutoscaler'],
+  ])('locks scaling when %s has a matching target', async (plural, kind) => {
+    state.scalerLists[plural] = [{
+      metadata: { namespace: 'prod', name: 'coffee-scaler' },
+      spec: { scaleTargetRef: { kind: 'Deployment', apiVersion: 'apps/v1', name: 'coffee' } },
+    }]
+    await renderDeployment()
+    const scale = button('Scale')!
+    expect(scale.disabled).toBe(true)
+    expect(scale.getAttribute('aria-label')).toContain(`${kind} prod/coffee-scaler`)
+    await click(scale)
+    expect(dialogOpen()).toBe(false)
+    expect(state.scaleCalls).toHaveLength(0)
+
+    await renderDeployment({ data: { ...deployment, metadata: { ...deployment.metadata, name: 'other' } } })
+    expect(button('Scale')!.disabled).toBe(false)
+  })
+
+  it('waits for discovery, ignores other namespaces and ignores CronHPA targeting an HPA directly', async () => {
+    state.discoveryPending = true
+    await renderDeployment()
+    expect(button('Scale')!.disabled).toBe(true)
+    expect(button('Scale')!.getAttribute('aria-label')).toBe('Checking autoscaling controllers…')
+    state.discoveryPending = false
+    state.scalerLists.cronhorizontalpodautoscalers = [
+      { metadata: { namespace: 'other', name: 'other-cron' }, spec: { scaleTargetRef: { kind: 'Deployment', name: 'coffee' } } },
+      { metadata: { namespace: 'prod', name: 'hpa-cron' }, spec: { scaleTargetRef: { kind: 'HorizontalPodAutoscaler', name: 'coffee' } } },
+    ]
+    await renderDeployment()
+    expect(button('Scale')!.disabled).toBe(false)
+    await renderDeployment({ relationships: { scalers: [hpaRef] } })
+    expect(button('Scale')!.getAttribute('aria-label')).toContain('HorizontalPodAutoscaler prod/coffee.')
+    expect(button('Scale')!.getAttribute('aria-label')).not.toContain('hpa-cron')
   })
 
   it('disables with the adapter blocked reason while support is unknown', async () => {

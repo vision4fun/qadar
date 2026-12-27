@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"time"
 )
@@ -27,8 +26,7 @@ const maxTokensPerUser = 20
 
 var errTokenLimit = errors.New("token limit reached — revoke an unused token first")
 
-// APIToken is the management view of one token row. The hash and the group
-// snapshot never ride the API; groups are an internal auth detail.
+// APIToken 是供管理 API 使用的记录，不含令牌哈希或明文。
 type APIToken struct {
 	ID         string     `json:"id"`
 	Name       string     `json:"name"`
@@ -56,11 +54,11 @@ func hashAPIToken(plaintext string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// CreateToken stores one token for username with a snapshot of the issuing
-// session's OIDC groups (the identity the child will impersonate). Returns
-// the row plus the plaintext — the only time the latter ever exists server
-// side. expiresAt nil means no expiry.
-func (s *pgStore) CreateToken(username, name string, groups []string, expiresAt *time.Time) (APIToken, string, error) {
+// CreateToken 签发绑定账号且有固定到期时间的令牌，明文仅在签发时返回。
+func (s *pgStore) CreateToken(username, name string, expiresAt time.Time) (APIToken, string, error) {
+	if !expiresAt.After(time.Now()) {
+		return APIToken{}, "", errors.New("token expiry must be in the future")
+	}
 	var count int
 	if err := s.db.QueryRow(`SELECT count(*) FROM radar_mc_tokens WHERE username = $1`, username).Scan(&count); err != nil {
 		return APIToken{}, "", err
@@ -72,18 +70,11 @@ func (s *pgStore) CreateToken(username, name string, groups []string, expiresAt 
 	if err != nil {
 		return APIToken{}, "", err
 	}
-	if groups == nil {
-		groups = []string{}
-	}
-	gjson, err := json.Marshal(groups)
-	if err != nil {
-		return APIToken{}, "", err
-	}
-	rec := APIToken{ID: id, Name: name, Username: username, ExpiresAt: expiresAt}
+	rec := APIToken{ID: id, Name: name, Username: username, ExpiresAt: &expiresAt}
 	err = s.db.QueryRow(
-		`INSERT INTO radar_mc_tokens (token_hash, id, username, name, groups, expires_at)
-		 VALUES ($1, $2, $3, $4, $5, $6) RETURNING created_at`,
-		hash, id, username, name, string(gjson), expiresAt,
+		`INSERT INTO radar_mc_tokens (token_hash, id, username, name, expires_at)
+		 VALUES ($1, $2, $3, $4, $5) RETURNING created_at`,
+		hash, id, username, name, expiresAt,
 	).Scan(&rec.CreatedAt)
 	if err != nil {
 		return APIToken{}, "", err
@@ -133,22 +124,14 @@ func (s *pgStore) DeleteToken(id, username string) error {
 // TokenByHash resolves a presented credential on the auth path. Expired rows
 // read as unknown (sql.ErrNoRows) — expiry is enforced here, in SQL, so a
 // stale token can never slip through between check and use.
-func (s *pgStore) TokenByHash(hash string) (APIToken, []string, error) {
+func (s *pgStore) TokenByHash(hash string) (APIToken, error) {
 	var rec APIToken
-	var gjson string
 	err := s.db.QueryRow(
-		`SELECT id, name, username, groups, created_at, expires_at, last_used_at
+		`SELECT id, name, username, created_at, expires_at, last_used_at
 		 FROM radar_mc_tokens
-		 WHERE token_hash = $1 AND (expires_at IS NULL OR expires_at > now())`, hash,
-	).Scan(&rec.ID, &rec.Name, &rec.Username, &gjson, &rec.CreatedAt, &rec.ExpiresAt, &rec.LastUsedAt)
-	if err != nil {
-		return APIToken{}, nil, err
-	}
-	var groups []string
-	if err := json.Unmarshal([]byte(gjson), &groups); err != nil {
-		return APIToken{}, nil, err
-	}
-	return rec, groups, nil
+		 WHERE token_hash = $1 AND expires_at > now()`, hash,
+	).Scan(&rec.ID, &rec.Name, &rec.Username, &rec.CreatedAt, &rec.ExpiresAt, &rec.LastUsedAt)
+	return rec, err
 }
 
 // TouchToken records use, throttled to one write per token per 5 minutes so

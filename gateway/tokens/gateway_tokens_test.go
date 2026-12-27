@@ -13,7 +13,7 @@ import (
 
 // --- memRepo token methods (mirror pgStore semantics) ----------------------
 
-func (m *memRepo) CreateToken(username, name string, groups []string, expiresAt *time.Time) (APIToken, string, error) {
+func (m *memRepo) CreateToken(username, name string, expiresAt time.Time) (APIToken, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	count := 0
@@ -29,8 +29,8 @@ func (m *memRepo) CreateToken(username, name string, groups []string, expiresAt 
 	if err != nil {
 		return APIToken{}, "", err
 	}
-	rec := APIToken{ID: id, Name: name, Username: username, CreatedAt: time.Now(), ExpiresAt: expiresAt}
-	m.tokens = append(m.tokens, memToken{rec: rec, hash: hash, groups: append([]string(nil), groups...), plaintext: plaintext})
+	rec := APIToken{ID: id, Name: name, Username: username, CreatedAt: time.Now(), ExpiresAt: &expiresAt}
+	m.tokens = append(m.tokens, memToken{rec: rec, hash: hash, plaintext: plaintext})
 	return rec, plaintext, nil
 }
 
@@ -58,19 +58,19 @@ func (m *memRepo) DeleteToken(id, username string) error {
 	return sql.ErrNoRows
 }
 
-func (m *memRepo) TokenByHash(hash string) (APIToken, []string, error) {
+func (m *memRepo) TokenByHash(hash string) (APIToken, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, t := range m.tokens {
 		if t.hash != hash {
 			continue
 		}
-		if t.rec.ExpiresAt != nil && !t.rec.ExpiresAt.After(time.Now()) {
+		if t.rec.ExpiresAt == nil || !t.rec.ExpiresAt.After(time.Now()) {
 			break // expired reads as unknown, like the SQL WHERE clause
 		}
-		return t.rec, t.groups, nil
+		return t.rec, nil
 	}
-	return APIToken{}, nil, sql.ErrNoRows
+	return APIToken{}, sql.ErrNoRows
 }
 
 func (m *memRepo) TouchToken(hash string) error {
@@ -125,7 +125,9 @@ func TestTokensAPILifecycle(t *testing.T) {
 
 	// Own list shows it; bob's list stays empty.
 	rec := doJSON(gw, sessionRequest("GET", "/api/me/tokens"))
-	var mine struct{ Tokens []APIToken `json:"tokens"` }
+	var mine struct {
+		Tokens []APIToken `json:"tokens"`
+	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &mine); err != nil || len(mine.Tokens) != 1 {
 		t.Fatalf("own list = %s (err %v)", rec.Body.String(), err)
 	}
@@ -160,7 +162,7 @@ func TestTokensAPILifecycle(t *testing.T) {
 func TestTokensAPIValidation(t *testing.T) {
 	gw, _, repo := grantsAPITest(t)
 
-	for _, body := range []string{`{}`, `{"name":""}`, `{"name":"x","expiresInDays":-1}`, `{"name":"x","expiresInDays":4000}`} {
+	for _, body := range []string{`{}`, `{"name":""}`, `{"name":"x"}`, `{"name":"x","expiresInDays":0}`, `{"name":"x","expiresInDays":-1}`, `{"name":"x","expiresInDays":4000}`} {
 		r := sessionRequest("POST", "/api/me/tokens")
 		r.Body = io.NopCloser(strings.NewReader(body))
 		if rec := doJSON(gw, r); rec.Code != 400 {
@@ -176,12 +178,12 @@ func TestTokensAPIValidation(t *testing.T) {
 	}
 	// Per-user cap surfaces as 409.
 	for i := 0; i < maxTokensPerUser; i++ {
-		if _, _, err := repo.CreateToken("alice@example.com", "bulk", nil, nil); err != nil {
+		if _, _, err := repo.CreateToken("alice@example.com", "bulk", time.Now().Add(time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	r = sessionRequest("POST", "/api/me/tokens")
-	r.Body = io.NopCloser(strings.NewReader(`{"name":"one-too-many"}`))
+	r.Body = io.NopCloser(strings.NewReader(`{"name":"one-too-many","expiresInDays":30}`))
 	if rec := doJSON(gw, r); rec.Code != 409 {
 		t.Fatalf("over-cap code = %d", rec.Code)
 	}
@@ -209,7 +211,7 @@ func patRequest(method, path, plaintext string) *http.Request {
 
 func TestPATDataPlane(t *testing.T) {
 	gw, _, repo, echoes := patGateway(t)
-	_, plaintext, err := repo.CreateToken("alice@example.com", "mcp", []string{"devs", "ops"}, nil)
+	_, plaintext, err := repo.CreateToken("alice@example.com", "mcp", time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,8 +239,8 @@ func TestPATDataPlane(t *testing.T) {
 func TestPATRejectedCredentials(t *testing.T) {
 	gw, _, repo, _ := patGateway(t)
 	past := time.Now().Add(-time.Hour)
-	_, expired, _ := repo.CreateToken("alice@example.com", "expired", nil, &past)
-	_, revoked, _ := repo.CreateToken("alice@example.com", "revoked", nil, nil)
+	_, expired, _ := repo.CreateToken("alice@example.com", "expired", past)
+	_, revoked, _ := repo.CreateToken("alice@example.com", "revoked", time.Now().Add(time.Hour))
 	toks, _ := repo.ListTokens("alice@example.com")
 	for _, tok := range toks {
 		if tok.Name == "revoked" {
@@ -263,7 +265,7 @@ func TestPATRejectedCredentials(t *testing.T) {
 
 func TestPATScopeLimits(t *testing.T) {
 	gw, _, repo, _ := patGateway(t)
-	_, plaintext, _ := repo.CreateToken("alice@example.com", "mcp", nil, nil)
+	_, plaintext, _ := repo.CreateToken("alice@example.com", "mcp", time.Now().Add(time.Hour))
 
 	// Management APIs stay session-only: a PAT alone gets 401.
 	if rec := doJSON(gw, patRequest("GET", "/api/tokens", plaintext)); rec.Code != 401 {
@@ -273,7 +275,7 @@ func TestPATScopeLimits(t *testing.T) {
 		t.Fatalf("PAT self-list code = %d", rec.Code)
 	}
 	// Cluster visibility still applies: bob without grants is refused.
-	_, bobToken, _ := repo.CreateToken("bob@example.com", "mcp", nil, nil)
+	_, bobToken, _ := repo.CreateToken("bob@example.com", "mcp", time.Now().Add(time.Hour))
 	if rec := doJSON(gw, patRequest("GET", "/c/alpha/mcp", bobToken)); rec.Code != 403 {
 		t.Fatalf("bob PAT code = %d", rec.Code)
 	}
@@ -286,7 +288,7 @@ func TestPATScopeLimits(t *testing.T) {
 func TestPATNeverBootstraps(t *testing.T) {
 	gw, sup, _ := testGateway(t) // fresh roster: no admins yet
 	repo := sup.repo.(*memRepo)
-	_, plaintext, _ := repo.CreateToken("alice@example.com", "mcp", nil, nil)
+	_, plaintext, _ := repo.CreateToken("alice@example.com", "mcp", time.Now().Add(time.Hour))
 	// Visibility: a direct namespace grant lets the request reach the child
 	// without admin status, exercising the bootstrap window with a live token.
 	if err := repo.SetUserNamespace("alice@example.com", "alpha", "default", "readonly"); err != nil {

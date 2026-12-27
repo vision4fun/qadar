@@ -5,6 +5,13 @@
 // 组件 import 走 '@gw' 别名（指向本目录），由 vite.config.gateway.ts 定义。
 // file 路径相对 radar 仓库根目录。
 
+// 与运行时 /api/capabilities 注入同源，只扩展网关项目内的类型。
+declare module '@skyhook-io/k8s-ui/types/core' {
+  interface Capabilities {
+    multiClusterGateway?: boolean
+  }
+}
+
 export interface SourcePatch {
   file: string
   find: string
@@ -12,13 +19,111 @@ export interface SourcePatch {
 }
 
 export const gatewayPatches: SourcePatch[] = [
-  // ── web/src/App.tsx：顶栏 ScopePill 内按 capability 替换集群切换器 ──
+  // ── Helm Catalog：管理当前集群的共享仓库 ──
+  {
+    file: 'web/src/components/helm/ChartBrowser.tsx',
+    find: `import { useCanHelmWrite, useIsAuthEnabled } from '../../contexts/CapabilitiesContext'`,
+    replace: `import { useCanHelmWrite, useIsAuthEnabled, useCapabilitiesContext } from '../../contexts/CapabilitiesContext'
+import { GatewayHelmRepositories } from '@gw/GatewayHelmRepositories'`,
+  },
+  {
+    file: 'web/src/components/helm/ChartBrowser.tsx',
+    find: `export function ChartBrowser({ onChartSelect }: ChartBrowserProps) {
+  const [chartSource, setChartSource]`,
+    replace: `export function ChartBrowser({ onChartSelect }: ChartBrowserProps) {
+  const { multiClusterGateway } = useCapabilitiesContext()
+  const [chartSource, setChartSource]`,
+  },
+  {
+    file: 'web/src/components/helm/ChartBrowser.tsx',
+    find: `        {/* Repository filter dropdown (only for local) */}`,
+    replace: `        {chartSource === 'local' && multiClusterGateway && (
+          <GatewayHelmRepositories onRemoved={name => setSelectedRepo(current => current === name ? 'all' : current)} />
+        )}
+        {/* Repository filter dropdown (only for local) */}`,
+  },
+  {
+    file: 'web/src/components/helm/ChartBrowser.tsx',
+    find: `                    <p className="mt-1">
+                      Add repositories using <code className="inline-code">helm repo add</code>
+                    </p>`,
+    replace: `                    {multiClusterGateway ? (
+                      <p className="mt-1">Ask a gateway super admin to add a repository for this cluster.</p>
+                    ) : (
+                      <p className="mt-1">
+                        Add repositories using <code className="inline-code">helm repo add</code>
+                      </p>
+                    )}`,
+  },
+  // ops 能写已授权的 namespace，但没有创建 namespace 的权限。不要默认请求创建。
+  {
+    file: 'web/src/components/helm/InstallWizard.tsx',
+    find: `  const [createNamespace, setCreateNamespace] = useState(true)`,
+    replace: `  const [createNamespace, setCreateNamespace] = useState(false)`,
+  },
+  // ── Rollout 详情：只给原生 ReplicaSet 版本树补充原地接管的旧 Pod ──
+  {
+    file: 'web/src/components/resources/renderers/RolloutRenderer.tsx',
+    find: `import { useCapabilitiesContext } from '../../../contexts/CapabilitiesContext'
+`,
+    replace: `import { useCapabilitiesContext } from '../../../contexts/CapabilitiesContext'
+import { useAdoptedRolloutPods } from '@gw/useAdoptedRolloutPods'
+`,
+  },
+  {
+    file: 'web/src/components/resources/renderers/RolloutRenderer.tsx',
+    find: `  const { impersonation } = useCapabilitiesContext()
+  const action = useRolloutAction()
+  const { data: analysisRunsResponse, error: analysisRunsError } = useRolloutAnalysisRuns(namespace, name)
+  const { data: revisions } = useWorkloadRevisions('rollouts', namespace, name)
+  const { data: podsResponse } = useWorkloadPods('rollouts', namespace, name)
+`,
+    replace: `  const { impersonation, multiClusterGateway, username } = useCapabilitiesContext()
+  const action = useRolloutAction()
+  const { data: analysisRunsResponse, error: analysisRunsError } = useRolloutAnalysisRuns(namespace, name)
+  const { data: revisions, isSuccess: revisionsReadable } = useWorkloadRevisions('rollouts', namespace, name)
+  const { data: podsResponse, isSuccess: podsReadable } = useWorkloadPods('rollouts', namespace, name)
+  const pods = useAdoptedRolloutPods(
+    { namespace, name, uid: data?.metadata?.uid ?? '' },
+    revisions,
+    podsResponse?.pods,
+    multiClusterGateway === true && revisionsReadable && podsReadable,
+    username,
+  )
+`,
+  },
+  {
+    file: 'web/src/components/resources/renderers/RolloutRenderer.tsx',
+    find: `      pods={podsResponse?.pods}`,
+    replace: `      pods={pods}`,
+  },
+
+  // ── 实时流量：ACK 应用市场安装，不进入 Radar 的命令或 Helm 安装向导 ──
+  {
+    file: 'web/src/components/traffic/TrafficWizard.tsx',
+    find: `<span>CNI: {cluster?.cni || 'unknown'}</span>`,
+    replace: `<span>CNI: {cluster?.cni === 'terway' ? 'Terway' : (cluster?.cni || 'unknown')}</span>`,
+  },
+  {
+    file: 'web/src/components/traffic/TrafficWizard.tsx',
+    find: `                  {recommendation.helmChart ? (`,
+    replace: `                  {recommendation.name === 'ack-terway-hubble' ? (
+                    <button
+                      type="button"
+                      onClick={() => setState('checking')}
+                      className="w-full px-4 py-2 text-sm font-medium rounded btn-brand"
+                    >
+                      I've installed the ACK app
+                    </button>
+                  ) : recommendation.helmChart ? (`,
+  },
+  // ── web/src/App.tsx：网关集群切换器与运维授权提示 ──
   {
     file: 'web/src/App.tsx',
     find: `import { ContextSwitcher } from './components/ContextSwitcher'
 `,
     replace: `import { ContextSwitcher } from './components/ContextSwitcher'
-import { GatewayClusterSwitcher } from '@gw/GatewayClusterSwitcher'
+import { GatewayClusterSwitcher, GatewayOpsPendingBanner } from '@gw/GatewayClusterSwitcher'
 `,
   },
   {
@@ -30,6 +135,12 @@ import { GatewayClusterSwitcher } from '@gw/GatewayClusterSwitcher'
               {capabilities?.multiClusterGateway
                 ? <GatewayClusterSwitcher variant="segment" />
                 : <ContextSwitcher ref={contextSwitcherRef} variant="segment" />}`,
+  },
+  {
+    file: 'web/src/App.tsx',
+    find: `      {contentReady && <ImpersonationNoticeBanner />}`,
+    replace: `      {contentReady && <ImpersonationNoticeBanner />}
+      {contentReady && capabilities?.multiClusterGateway && authMe?.username && <GatewayOpsPendingBanner username={authMe.username} />}`,
   },
 
   // ── web/src/components/nav/PrimaryNavRail.tsx：Applications 提升到第二位 ──
@@ -65,13 +176,13 @@ import { GatewayClustersSettings, useGatewayAdminMe } from '@gw/GatewayClustersS
   {
     file: 'web/src/components/settings/SettingsDialog.tsx',
     find: `  const capabilities = useCapabilitiesContext()
-  const { data: settingsCluster } = useClusterInfo()
+  const { connection } = useConnection()
 `,
     replace: `  const capabilities = useCapabilitiesContext()
   // Multi-Cluster is super-admin-only: the gateway's /api/admins/me decides
   // membership (radar_mc_admins), not the child's capabilities.
   const gatewayAdminMe = useGatewayAdminMe(Boolean(capabilities?.multiClusterGateway))
-  const { data: settingsCluster } = useClusterInfo()
+  const { connection } = useConnection()
 `,
   },
   {
@@ -329,6 +440,147 @@ import { GatewayApplyRequests } from '@gw/GatewayApplyRequests'
     replace: `        <GatewayApplyRequests active />
 
         {/* Issues on the left, the cards beside them.`,
+  },
+
+  // ── HomeTop：已分配节点不依赖全局节点池；只接受 Gateway 标记过范围的容量数据 ──
+  {
+    file: 'web/src/components/home/HomeTop.tsx',
+    find: `import { mcpEndpointUrl } from '../../api/config'`,
+    replace: `import { mcpEndpointUrl } from '../../api/config'
+import { useGatewayAdminMe } from '@gw/GatewayClustersSettings'`,
+  },
+  {
+    file: 'web/src/components/home/HomeTop.tsx',
+    find: `  const { data: capacityData, isError: capacityRefreshFailed, isPending: capacityPending } = useCapacityOverview({ enabled: !!capacityEnabled && !(data.resourceCounts?.restricted ?? []).includes('nodes') })`,
+    replace: `  const gateway = useCapabilitiesContext().multiClusterGateway === true
+  const gatewayMe = useGatewayAdminMe(gateway && !!capacityEnabled)
+  const nonAdmin = gateway && gatewayMe?.admin === false && Boolean(gatewayMe.username)
+  const { data: capacityData, isError: capacityRefreshFailed, isPending: capacityPending } = useCapacityOverview({ enabled: !!capacityEnabled && (nonAdmin || !(data.resourceCounts?.restricted ?? []).includes('nodes')) })`,
+  },
+  {
+    file: 'web/src/components/home/HomeTop.tsx',
+    find: `  const nodesUnknown = nodesRestricted || nodesFailed || nodesLoading
+  const usageUnreported`,
+    replace: `  const nodesUnknown = nodesRestricted || nodesFailed || nodesLoading
+  const assignedCapacity = gateway && capacity?.coverage.nodes?.reasonCode === 'assigned_nodes_only' ? capacity : undefined
+  const assignedHome = !!capacityEnabled && (nonAdmin || !!assignedCapacity)
+  const assignedCount = assignedCapacity?.summary.nodeCount
+  const assignedCountMismatch = !nodesUnknown && assignedCount != null && assignedCount !== c.nodes.total
+  const assignedNotice = capacityRefreshFailed ? 'Could not load assigned node capacity.'
+    : capacityPending || assignedCountMismatch ? 'Reading assigned node capacity…'
+    : assignedCount === 0 ? 'No assigned nodes.'
+    : !assignedCapacity?.summary.clusterScheduling ? 'Could not load assigned node capacity.' : undefined
+  const assignedFigure = nodesUnknown ? (assignedNotice ? undefined : assignedCount) : c.nodes.total
+  const assignedSub = nodesUnknown ? (assignedFigure != null ? 'Assigned nodes' : undefined)
+    : c.nodes.total === 0 ? undefined
+    : c.nodes.ready === c.nodes.total ? 'All nodes ready'
+    : <><span>{formatCount(c.nodes.ready)}/{formatCount(c.nodes.total)}</span>{' '}<span>Nodes ready</span></>
+  const showCapacityPanel = assignedHome || !nodesRestricted
+  const usageUnreported`,
+  },
+  {
+    file: 'web/src/components/home/HomeTop.tsx',
+    find: `!nodesRestricted && '@[760px]:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)] @[1150px]:grid-cols-[minmax(0,1.9fr)_minmax(0,1fr)]')}>
+        {!nodesRestricted && <Panel`,
+    replace: `showCapacityPanel && '@[760px]:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)] @[1150px]:grid-cols-[minmax(0,1.9fr)_minmax(0,1fr)]')}>
+        {showCapacityPanel && <Panel`,
+  },
+  {
+    file: 'web/src/components/home/HomeTop.tsx',
+    find: `          title={capacityEnabled ? 'Capacity' : 'Nodes'}
+          figure={nodesUnknown ? undefined : formatCount(c.nodes.total)}
+          sub={nodesRestricted ? 'Nodes can’t be listed here'`,
+    replace: `          title={assignedHome ? 'Assigned node capacity' : capacityEnabled ? 'Capacity' : 'Nodes'}
+          figure={assignedHome ? (assignedFigure == null ? undefined : formatCount(assignedFigure)) : nodesUnknown ? undefined : formatCount(c.nodes.total)}
+          sub={assignedHome ? assignedSub : nodesRestricted ? 'Nodes can’t be listed here'`,
+  },
+  {
+    file: 'web/src/components/home/HomeTop.tsx',
+    find: `          <PoolTable
+            pools={shownPools}`,
+    replace: `          {assignedHome ? <AssignedHomeCapacity
+            notice={assignedNotice}
+            scheduling={assignedNotice ? undefined : assignedCapacity?.summary.clusterScheduling}
+            onNodes={() => onNavigateToKind('nodes')}
+            onCapacity={() => onNavigateToView('capacity')}
+          /> : <PoolTable
+            pools={shownPools}`,
+  },
+  {
+    file: 'web/src/components/home/HomeTop.tsx',
+    find: `          />
+        </Panel>}
+        <Panel
+          title="Workloads"`,
+    replace: `          />}
+        </Panel>}
+        <Panel
+          title="Workloads"`,
+  },
+  {
+    file: 'web/src/components/home/HomeTop.tsx',
+    find: `        {nodesRestricted && (data.namespaceRequests`,
+    replace: `        {nodesRestricted && !assignedHome && (data.namespaceRequests`,
+  },
+  {
+    file: 'web/src/components/home/HomeTop.tsx',
+    find: `// A tile's key hides when a narrow table shows counts instead of those tiles.`,
+    replace: `// 精确观测缺少某项请求代表没有请求该项；未观测、部分采集未读到或无供给记录则不能补零。
+function assignedHomeAmount(resource: 'cpu' | 'memory', observation: SchedulingFigures['scheduledRequests'], isRequest = false) {
+  const certainty = observation?.certainty
+  if (!observation || (certainty !== 'exact' && !(isRequest && certainty === 'lower_bound'))) return null
+  const raw = observation.resources[resource]
+  const value = raw == null && isRequest && certainty === 'exact' ? 0 : parseQuantity(raw)
+  if (value == null || value < 0 || !Number.isFinite(value)) return null
+  const floor = certainty === 'lower_bound'
+  const [scale, unit]: [number, string] = resource === 'cpu'
+    ? value > 0 && value < 0.001 ? [1e-9, 'nCPU'] : [1, 'CPU cores']
+    : value === 0 || value >= 2 ** 30 ? [2 ** 30, 'GiB'] : value >= 2 ** 20 ? [2 ** 20, 'MiB'] : value >= 2 ** 10 ? [2 ** 10, 'KiB'] : [1, 'B']
+  const scaled = value / scale
+  const displayed = floor ? Math.floor(scaled * 1000) / 1000 : scaled
+  return { text: new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 }).format(displayed), unit, floor }
+}
+
+function AssignedHomeCapacity({ notice, scheduling, onNodes, onCapacity }: {
+  notice?: string
+  scheduling?: SchedulingFigures
+  onNodes: () => void
+  onCapacity: () => void
+}) {
+  const amount = (a: ReturnType<typeof assignedHomeAmount>) => a
+    ? <>{a.floor && <><span>At least</span>{' '}</>}<span>{a.text}</span>{' '}<span>{a.unit}</span></>
+    : <span className="text-theme-text-tertiary">Unknown</span>
+  const linkClass = 'rounded text-xs font-medium text-accent underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent'
+  return (
+    <div>
+      {notice ? <p className="py-2 text-xs text-theme-text-tertiary">{notice}</p> : (
+        <>
+          <table className="mt-2 w-full table-fixed text-left text-xs">
+            <thead className="border-b border-theme-border/60 text-theme-text-tertiary">
+              <tr><th scope="col" className="w-[28%] pb-1 font-normal">Resource</th><th scope="col" className="pb-1 font-normal">Requested</th><th scope="col" className="pb-1 font-normal">Allocatable</th></tr>
+            </thead>
+            <tbody className="divide-y divide-theme-border/60 text-theme-text-secondary">
+              {(['cpu', 'memory'] as const).map(resource => (
+                <tr key={resource}>
+                  <th scope="row" className="py-1.5 pr-2 font-medium text-theme-text-primary">{resource === 'cpu' ? 'CPU' : 'Memory'}</th>
+                  <td className="py-1.5 pr-2 tabular-nums">{amount(assignedHomeAmount(resource, scheduling?.scheduledRequests, true))}</td>
+                  <td className="py-1.5 tabular-nums">{amount(assignedHomeAmount(resource, scheduling?.allocatable))}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="mt-1 text-xs text-theme-text-tertiary">Whole-node totals include system and other namespace workloads, regardless of the namespace filter.</p>
+        </>
+      )}
+      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
+        <button type="button" onClick={onNodes} className={linkClass}>View assigned nodes</button>
+        <button type="button" onClick={onCapacity} className={linkClass}>View capacity</button>
+      </div>
+    </div>
+  )
+}
+
+// A tile's key hides when a narrow table shows counts instead of those tiles.`,
   },
 
   // ── packages/k8s-ui/src/components/shared/CreateResourceDialog.tsx：──
@@ -620,6 +872,8 @@ import { ConvertToDeploymentAction } from '@gw/ConvertToDeploymentAction'
 import { AutoscalingAction } from '@gw/AutoscalingAction'
 import { EditDeploymentAction } from '@gw/EditDeploymentAction'
 import { GatewayNodeLabelsAction } from '@gw/GatewayNodeLabelsAction'
+import { ProjectNodeMetadataActions } from '@gw/GatewayBulkNodeLabels'
+import { isCoreNode as isCoreNodeTarget, useGatewayProjectNodeActions } from '@gw/useNodeLabelAdmin'
 `,
   },
   {
@@ -628,18 +882,29 @@ import { GatewayNodeLabelsAction } from '@gw/GatewayNodeLabelsAction'
     () => ({
       ...baseActionsBarProps,
 `,
-    replace: `  const actionsBarProps = useMemo(
+    replace: `  // Gateway write-action gate: the same namespace workload-write probe upstream
+  // uses for Scale/Restart. canPatchWorkload itself is local to useActionsBarProps
+  // (out of scope here), so recompute it from this component's own nsCaps.
+  const gatewayWorkloadWriteAllowed = !workloadWritesPending && canPatchWorkloadKind({ name: apiKind, group: effectiveGroup }, workloadWrites)
+  const actionsBarProps = useMemo(
     () => ({
       ...baseActionsBarProps,
-      editDeploymentAction: <EditDeploymentAction data={resource} namespace={namespace} name={name} />,
-      setCanaryAction: <SetCanaryAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} />,
-      hybridScheduleAction: <HybridScheduleAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} />,
-      rollingUpdateAction: <RollingUpdateAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} />,
-      convertToDeploymentAction: <ConvertToDeploymentAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} />,
-      autoscalingAction: <AutoscalingAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} />,
-      setIngressAction: <SetIngressAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} />,
-      setServiceAction: <SetServiceAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} />,
-      nodeLabelsAction: <GatewayNodeLabelsAction node={name} />,
+      // Gateway write actions follow the upstream workload-write gate: hidden
+      // for readonly (view) users, the same signal that hides upstream
+      // Restart/Rollback/Scale/Set image.
+      // 归属和系统标签由超管管理，项目变更使用专用动作。
+      editDeploymentAction: gatewayWorkloadWriteAllowed ? <EditDeploymentAction data={resource} namespace={namespace} name={name} scalers={relationships?.scalers} /> : undefined,
+      setCanaryAction: gatewayWorkloadWriteAllowed ? <SetCanaryAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} /> : undefined,
+      hybridScheduleAction: gatewayWorkloadWriteAllowed ? <HybridScheduleAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} /> : undefined,
+      rollingUpdateAction: gatewayWorkloadWriteAllowed ? <RollingUpdateAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} /> : undefined,
+      convertToDeploymentAction: gatewayWorkloadWriteAllowed ? <ConvertToDeploymentAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} /> : undefined,
+      autoscalingAction: gatewayWorkloadWriteAllowed ? <AutoscalingAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} /> : undefined,
+      setIngressAction: gatewayWorkloadWriteAllowed ? <SetIngressAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} /> : undefined,
+      setServiceAction: gatewayWorkloadWriteAllowed ? <SetServiceAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} /> : undefined,
+      nodeLabelsAction: isCoreNode && resource?.metadata?.uid ? <>
+        <GatewayNodeLabelsAction node={name} />
+        <ProjectNodeMetadataActions targets={[{ name, uid: resource.metadata.uid }]} />
+      </> : undefined,
 `,
   },
   {
@@ -655,17 +920,146 @@ import { GatewayNodeLabelsAction } from '@gw/GatewayNodeLabelsAction'
   )`,
     replace: `    [
       baseActionsBarProps,
+      gatewayWorkloadWriteAllowed,
+      isCoreNode,
+      resource?.metadata?.uid,
       loadImagesWithTargetOwnership,
       submitAndOpenRun,
       imageOwnership,
       onCompareTo,
       onCompareAcrossClusters,
       resource,
+      relationships?.scalers,
       namespace,
       name,
       navigateToResource,
     ],
   )`,
+  },
+
+  // 抽屉和 GPU 行动作也使用同一份伸缩器判断，不改上游权限门控。
+  {
+    file: 'web/src/components/resources/renderers/WorkloadRenderer.tsx',
+    find: `import type { ReactNode } from 'react'`,
+    replace: `import type { ReactNode } from 'react'
+import { CHECKING_REPLICA_SCALERS, useReplicaScaling } from '@gw/workloadTarget'`,
+  },
+  {
+    file: 'web/src/components/resources/renderers/WorkloadRenderer.tsx',
+    find: `  const hpaRefs = (scaleBlockedBy ?? []).filter(ref => {`,
+    replace: `  const replicaScaling = useReplicaScaling(data, namespace, scaleBlockedBy, canScale && Boolean(SCALE_WRITE_KEYS[kind]))
+  const hpaRefs = (replicaScaling.scalers ?? []).filter(ref => {`,
+  },
+  {
+    file: 'web/src/components/resources/renderers/WorkloadRenderer.tsx',
+    find: `      scaleBlockedBy={scaleBlockedBy}`,
+    replace: `      scaleBlockedBy={replicaScaling.scalers}`,
+  },
+  {
+    file: 'web/src/components/resources/renderers/WorkloadRenderer.tsx',
+    find: `      scaleDeniedReason={scaleDeniedReason}`,
+    replace: `      scaleDeniedReason={scaleDeniedReason ?? (replicaScaling.checking ? CHECKING_REPLICA_SCALERS : undefined)}`,
+  },
+  {
+    file: 'web/src/components/gpus/GPUWorkloadRowActions.tsx',
+    find: `  manualScaleBlockedReason,
+  replicaScalers,
+`,
+    replace: '',
+  },
+  {
+    file: 'web/src/components/gpus/GPUWorkloadRowActions.tsx',
+    find: `import type { GPUWorkloadRow } from '../../api/gpus'`,
+    replace: `import type { GPUWorkloadRow } from '../../api/gpus'
+import { useReplicaScaling } from '@gw/workloadTarget'`,
+  },
+  {
+    file: 'web/src/components/gpus/GPUWorkloadRowActions.tsx',
+    find: `  const scalers = replicaScalers(resource.relationships?.scalers)`,
+    replace: `  const replicaScaling = useReplicaScaling({ ...resource.data, kind: row.ref.kind, metadata: { name } }, namespace, resource.relationships?.scalers, active && Boolean(uid))`,
+  },
+  {
+    file: 'web/src/components/gpus/GPUWorkloadRowActions.tsx',
+    find: `    blockedReason: scalers ? manualScaleBlockedReason(scalers) : undefined,`,
+    replace: `    blockedReason: replicaScaling.reason,`,
+  },
+
+  // 引导式 Edit 的副本约束同时覆盖 YAML 预览和正式提交，不影响普通 YAML 编辑器。
+  {
+    file: 'web/src/components/shared/CreateResourceDialog.tsx',
+    find: `export function CreateResourceDialog(props: Omit<BaseProps, 'onApply' | 'isApplying' | 'onPreview' | 'isPreviewing' | 'previewError' | 'schemaLoader'>) {`,
+    replace: `export function CreateResourceDialog({ validateManifest, validatePreview, ...props }: Omit<BaseProps, 'onApply' | 'isApplying' | 'onPreview' | 'isPreviewing' | 'previewError' | 'schemaLoader'> & {
+  validateManifest?: (yaml: string) => void
+  validatePreview?: (result: Awaited<ReturnType<NonNullable<BaseProps['onPreview']>>>, yaml: string, preserveReplicas?: boolean) => string | undefined
+}) {`,
+  },
+  {
+    file: 'web/src/components/shared/CreateResourceDialog.tsx',
+    find: `      onApply={(params) => applyResource.mutateAsync(params)}
+      isApplying={applyResource.isPending}
+      onPreview={features?.yamlReview ? (params) => previewResources.mutateAsync(params) : undefined}`,
+    replace: `      onApply={async (params) => {
+        validateManifest?.(params.yaml)
+        return applyResource.mutateAsync(params)
+      }}
+      isApplying={applyResource.isPending}
+      onPreview={features?.yamlReview || validatePreview ? async (params) => {
+        validateManifest?.(params.yaml)
+        const result = await previewResources.mutateAsync(params)
+        const reviewedYaml = validatePreview?.(result, params.yaml)
+        if (reviewedYaml === undefined) return result
+        validateManifest?.(reviewedYaml)
+        const refreshed = await previewResources.mutateAsync({ ...params, yaml: reviewedYaml })
+        validatePreview?.(refreshed, reviewedYaml, true)
+        return { ...refreshed, reviewedYaml }
+      } : undefined}`,
+  },
+  // 编辑流程可能补回当前副本数；只把二次审查通过的 YAML 用于展示和提交，
+  // 写入失败时从原草稿重新预览，避免把补回的副本数当成用户要求修改的值。
+  {
+    file: 'packages/k8s-ui/src/components/shared/CreateResourceDialog.tsx',
+    find: `    documents: YamlPreviewResult[]
+    nonAtomic: boolean
+    context?: string
+  }>`,
+    replace: `    documents: YamlPreviewResult[]
+    nonAtomic: boolean
+    context?: string
+    reviewedYaml?: string
+  }>`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/CreateResourceDialog.tsx',
+    find: `  const [preview, setPreview] = useState<{
+    yaml: string`,
+    replace: `  const [preview, setPreview] = useState<{
+    yaml: string
+    draftYaml: string`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/CreateResourceDialog.tsx',
+    find: `        setPreview({
+          yaml,
+          mode,`,
+    replace: `        setPreview({
+          yaml: result.reviewedYaml ?? yaml,
+          draftYaml: yaml,
+          mode,`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/CreateResourceDialog.tsx',
+    find: `          const refreshed = await onPreview({
+            yaml: preview.yaml,`,
+    replace: `          const refreshed = await onPreview({
+            yaml: preview.draftYaml,`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/CreateResourceDialog.tsx',
+    find: `            ...preview,
+            documents: refreshed.documents,`,
+    replace: `            ...preview,
+            yaml: refreshed.reviewedYaml ?? preview.draftYaml,
+            documents: refreshed.documents,`,
   },
 
   // ── packages/k8s-ui/src/components/workload/WorkloadView.tsx：──
@@ -965,6 +1359,237 @@ const GatewayOverviewCardActionsContext = createContext<{ runtime?: ReactNode; s
 `,
   },
 
+  {
+    file: 'web/src/components/ui/Omnibar.tsx',
+    find: `shownNote ? 'No matches in what Radar searched.'`,
+    replace: `(shownNote || (searchData && searchData.total_matched == null)) ? 'No matches in what Radar searched.'`,
+  },
+
+  {
+    file: 'web/src/components/capacity/shared.tsx',
+    find: `  if (response.state === "syncing")
+    return (`,
+    replace: `  if (response.coverage?.nodePools?.reasonCode === "assigned_subview_unavailable")
+    return (
+      <ScreenEmptyState
+        icon={Gauge}
+        title="Capacity unavailable in this view"
+        detail="This data cannot be attributed to assigned nodes. Use Capacity overview for assigned node capacity."
+      />
+    );
+  if (response.state === "syncing")
+    return (`,
+  },
+
+  // ── 已分配节点容量：沿用原生容量卡，不把下界画成整机占比 ──
+  {
+    file: 'web/src/components/capacity/CapacityOverview.tsx',
+    find: `  const response = query.data;
+  const hasObservableSurface =`,
+    replace: `  const response = query.data;
+  const assigned = response?.coverage.nodes?.reasonCode === "assigned_nodes_only";
+  const hasObservableSurface =`,
+  },
+  {
+    file: 'web/src/components/capacity/CapacityOverview.tsx',
+    find: `  const stateWithSurface =
+    (response?.state === "not_detected" || response?.state === "denied") &&
+    hasObservableSurface;`,
+    replace: `  const stateWithSurface =
+    (assigned || response?.state === "not_detected" || response?.state === "denied") &&
+    hasObservableSurface;`,
+  },
+  {
+    file: 'web/src/components/capacity/CapacityOverview.tsx',
+    find: `  const karpenterActive = data.state === "available";`,
+    replace: `  const karpenterActive = !assigned && data.state === "available";`,
+  },
+  {
+    file: 'web/src/components/capacity/CapacityOverview.tsx',
+    find: `      <ScreenEmptyState
+        icon={Layers3}
+        title="NodePool inventory unavailable"
+        detail={coverageMessage(data.coverage.nodePools, "NodePool inventory")}
+      />`,
+    replace: `      <GatewayCapacityGate>
+        <ScreenEmptyState
+          icon={Layers3}
+          title="NodePool inventory unavailable"
+          detail={coverageMessage(data.coverage.nodePools, "NodePool inventory")}
+        />
+      </GatewayCapacityGate>`,
+  },
+  {
+    file: 'web/src/components/capacity/CapacityOverview.tsx',
+    find: `                  Capacity overview
+                </h1>
+                <span className="text-xs text-theme-text-tertiary">
+                  cluster capacity posture · read-only diagnosis`,
+    replace: `                  {assigned ? "Assigned node capacity" : "Capacity overview"}
+                </h1>
+                <span className="text-xs text-theme-text-tertiary">
+                  {assigned ? "assigned nodes · read-only diagnosis" : "cluster capacity posture · read-only diagnosis"}`,
+  },
+  {
+    file: 'web/src/components/capacity/CapacityOverview.tsx',
+    find: `      {coverageIsDenied(coverage.nodePools) && (`,
+    replace: `      {!assigned && coverageIsDenied(coverage.nodePools) && (`,
+  },
+  {
+    file: 'web/src/components/capacity/CapacityOverview.tsx',
+    find: `        {podsDeniedFlag ? (
+          <KpiTile
+            label="Pending pods"`,
+    replace: `        {assigned ? null : podsDeniedFlag ? (
+          <KpiTile
+            label="Pending pods"`,
+  },
+  {
+    file: 'web/src/components/capacity/CapacityOverview.tsx',
+    find: `      <PendingDemandChips
+        summary={summary}
+        podsDenied={podsDeniedFlag}
+        podsObserved={coverageHasObservations(coverage.pods)}
+        podsPartial={coverageIsLowerBound(coverage.pods)}
+      />`,
+    replace: `      {!assigned && (
+        <PendingDemandChips
+          summary={summary}
+          podsDenied={podsDeniedFlag}
+          podsObserved={coverageHasObservations(coverage.pods)}
+          podsPartial={coverageIsLowerBound(coverage.pods)}
+        />
+      )}`,
+  },
+  {
+    file: 'web/src/components/capacity/format.ts',
+    find: `): boolean {
+  return Boolean(
+    coverageHasObservations(coverage) &&`,
+    replace: `): boolean {
+  if (coverage?.reasonCode === "assigned_nodes_only") return coverage.status === "partial";
+  return Boolean(
+    coverageHasObservations(coverage) &&`,
+  },
+  {
+    file: 'web/src/components/capacity/shared.tsx',
+    find: `  const pods = coverage[source];
+  const scope = pods?.scope;`,
+    replace: `  const pods = coverage[source];
+  if (coverage.nodes?.reasonCode === "assigned_nodes_only") {
+    return (
+      <span className="flex items-center gap-2">
+        <WithTooltip tip="Capacity and scheduled requests cover assigned nodes only; workload details still require separate access.">
+          <Badge tone="structural" size="sm">Assigned nodes</Badge>
+        </WithTooltip>
+        {coverageIsLowerBound(pods) && (
+          <Badge severity="warning" size="sm">≥ Scheduled requests are a lower bound</Badge>
+        )}
+      </span>
+    );
+  }
+  const scope = pods?.scope;`,
+  },
+  {
+    file: 'web/src/components/capacity/CapacityOverview.tsx',
+    find: `  const schedulingScope = clusterScheduling ? "cluster" : "karpenter";`,
+    replace: `  const schedulingScope = assigned ? "assigned" : clusterScheduling ? "cluster" : "karpenter";`,
+  },
+  {
+    file: 'web/src/components/capacity/ClusterSchedulingCard.tsx',
+    find: `type SchedulingScope = "cluster" | "karpenter";`,
+    replace: `type SchedulingScope = "cluster" | "karpenter" | "assigned";`,
+  },
+  {
+    file: 'web/src/components/capacity/ClusterSchedulingCard.tsx',
+    find: `  cluster: {
+    title: "Cluster scheduling capacity",`,
+    replace: `  assigned: {
+    title: "Assigned node capacity",
+    subtitle: "scheduled requests vs allocatable on assigned nodes · not usage",
+    inFlightLegend: "in flight (Karpenter, beyond the edge)",
+    empty: "No scheduling capacity observed on assigned nodes.",
+  },
+  cluster: {
+    title: "Cluster scheduling capacity",`,
+  },
+  {
+    file: 'web/src/components/capacity/ClusterSchedulingCard.tsx',
+    find: `  pending: CapacityQuantityObservation | undefined,
+): SchedulingBarRow[] {`,
+    replace: `  pending: CapacityQuantityObservation | undefined,
+  assigned = false,
+): SchedulingBarRow[] {`,
+  },
+  {
+    file: 'web/src/components/capacity/ClusterSchedulingCard.tsx',
+    find: `    () => deriveSchedulingRows(scheduling, pending),
+    [scheduling, pending],`,
+    replace: `    () => deriveSchedulingRows(scheduling, pending, scope === "assigned"),
+    [scheduling, pending, scope],`,
+  },
+  {
+    file: 'web/src/components/capacity/ClusterSchedulingCard.tsx',
+    find: `        observations.pending?.certainty ?? null,
+        // Absent in-flight`,
+    replace: `        ...(assigned ? [] : [observations.pending?.certainty ?? null]),
+        // Absent in-flight`,
+  },
+  {
+    file: 'web/src/components/capacity/ClusterSchedulingCard.tsx',
+    find: `      requestedFraction:
+        requestedNumber !== null &&`,
+    replace: `      requestedFraction:
+        (!assigned || (observations.requested?.certainty === "exact" && observations.allocatable?.certainty === "exact")) &&
+        requestedNumber !== null &&`,
+  },
+  {
+    file: 'web/src/components/capacity/ClusterSchedulingCard.tsx',
+    find: `      {primaryRows.map((row) => (
+        <SchedulingBarRowView key={row.resource} row={row} />`,
+    replace: `      {primaryRows.map((row) => (
+        <SchedulingBarRowView key={row.resource} row={row} assigned={scope === "assigned"} />`,
+  },
+  {
+    file: 'web/src/components/capacity/ClusterSchedulingCard.tsx',
+    find: `            {overflowRows.map((row) => (
+              <SchedulingBarRowView key={row.resource} row={row} />`,
+    replace: `            {overflowRows.map((row) => (
+              <SchedulingBarRowView key={row.resource} row={row} assigned={scope === "assigned"} />`,
+  },
+  {
+    file: 'web/src/components/capacity/ClusterSchedulingCard.tsx',
+    find: `function SchedulingBarRowView({ row }: { row: SchedulingBarRow }) {`,
+    replace: `function SchedulingBarRowView({ row, assigned }: { row: SchedulingBarRow; assigned: boolean }) {`,
+  },
+  {
+    file: 'web/src/components/capacity/ClusterSchedulingCard.tsx',
+    find: `  const ariaLabel = [
+    resourceLabel(row.resource),
+    row.requested !== null
+      ? \`\${formatQuantity(row.resource, row.requested)} requested\``,
+    replace: `  const requestedLowerBound = assigned && row.components.some(
+    ({ component, certainty }) => component === "requested" && certainty === "lower_bound",
+  );
+  const requestedText = row.requested === null ? null
+    : (requestedLowerBound ? "≥" : "") + formatQuantity(row.resource, row.requested);
+  const ariaLabel = [
+    resourceLabel(row.resource),
+    requestedText !== null
+      ? \`\${requestedText} requested\``,
+  },
+  {
+    file: 'web/src/components/capacity/ClusterSchedulingCard.tsx',
+    find: `          value={
+            row.requested !== null
+              ? formatQuantity(row.resource, row.requested)
+              : null
+          }
+          label="requested"`,
+    replace: `          value={requestedText}
+          label="requested"`,
+  },
+
   // ── web/src/components/capacity/CapacityOverview.tsx：命名空间配额面板 ──
   // 网关限定：用户可见命名空间的 ResourceQuota 用量 + 扩容申请/超管审批。
   {
@@ -994,6 +1619,248 @@ import { GatewayCapacityGate, GatewayNamespaceQuotas } from "@gw/GatewayNamespac
         showScaleDown={showScaleDown}`,
   },
 
+  // GPU 保留原生账本；明确区分节点整机请求、设备发布和遥测覆盖。
+  {
+    file: 'web/src/components/gpus/GPUOverview.tsx',
+    find: `  const podsCoverageText = coverageLabel(data.coverage.pods)`,
+    replace: `  const assigned = data.coverage.assignedNodes?.state === 'full'
+  const requestsIncomplete = assigned ? data.coverage.wholeNodeRequests?.state !== 'full' : podsIncomplete
+  const podsCoverageText = coverageLabel(assigned ? data.coverage.wholeNodeRequests : data.coverage.pods)`,
+  },
+  {
+    file: 'web/src/components/gpus/GPUOverview.tsx',
+    find: `{nodesIncomplete || podsIncomplete || slicesIncomplete || data.attentionLowerBound
+                ? 'readable cluster scope'
+                : 'whole cluster'}`,
+    replace: `{assigned ? 'Assigned nodes' : nodesIncomplete || podsIncomplete || slicesIncomplete || data.attentionLowerBound
+                ? 'readable cluster scope'
+                : 'whole cluster'}`,
+  },
+  {
+    file: 'web/src/components/gpus/GPUOverview.tsx',
+    find: `      {!nodesDenied && podsIncomplete && (
+        <Notice>
+          Pod visibility is limited ({podsCoverageText}), so Requested counts are lower bounds or
+          unavailable.
+        </Notice>
+      )}`,
+    replace: `      {assigned && (
+        <Notice>
+          GPU capacity and scheduled requests cover assigned nodes only; workload details still require separate access.
+          {(!advisory || advisory.coverage.judged === 0) && (
+            <span className="block">Verified GPU utilization is unavailable for workloads in scope.</span>
+          )}
+        </Notice>
+      )}
+
+      {!nodesDenied && requestsIncomplete && (
+        <Notice>
+          {assigned ? 'Whole-node GPU requests are a lower bound or unavailable.' : (
+            <>Pod visibility is limited ({podsCoverageText}), so Requested counts are lower bounds or unavailable.</>
+          )}
+        </Notice>
+      )}`,
+  },
+  {
+    file: 'web/src/components/gpus/GPUDevices.tsx',
+    find: `            Cluster-wide node inventory grouped by accelerator class, {telemetrySort.applied ? 'sorted within each class' : 'ordered problems first'}.`,
+    replace: `            {data?.coverage.assignedNodes?.state === 'full'
+              ? 'Readable device inventory on assigned nodes. This is not live utilization.'
+              : <>Cluster-wide node inventory grouped by accelerator class, {telemetrySort.applied ? 'sorted within each class' : 'ordered problems first'}.</>}`,
+  },
+  {
+    file: 'web/src/components/gpus/GPUDevices.tsx',
+    find: `  const inventoryIncomplete =
+    nodesIncomplete || slicesIncomplete || (nodesDenied && podsIncomplete)`,
+    replace: `  const assignedInventoryUnavailable = data?.coverage.deviceInventory?.state === 'uncached'
+  const inventoryIncomplete =
+    assignedInventoryUnavailable || nodesIncomplete || slicesIncomplete || (nodesDenied && podsIncomplete)`,
+  },
+  {
+    file: 'web/src/components/gpus/GPUDevices.tsx',
+    find: `      {slicesIncomplete && data && (`,
+    replace: `      {assignedInventoryUnavailable && (
+        <Notice>Scheduling capacity does not identify devices. See Overview for allocatable GPU resources and scheduled requests.</Notice>
+      )}
+
+      {slicesIncomplete && data && (`,
+  },
+  {
+    file: 'web/src/components/gpus/GPUWorkloads.tsx',
+    find: `            Non-terminal Pods requesting accelerators, grouped by highest readable controller root.`,
+    replace: `            {data?.coverage.assignedNodes?.state === 'full'
+              ? 'Readable accelerator workloads running on assigned nodes.'
+              : 'Non-terminal Pods requesting accelerators, grouped by highest readable controller root.'}`,
+  },
+  {
+    file: 'web/src/components/gpus/GPUNeedsAttentionCard.tsx',
+    find: `{data.attentionLowerBound
+                ? 'No active GPU Pod or Node issues observed in readable scope.'`,
+    replace: `{data.coverage.attention?.state === 'uncached'
+                ? 'GPU Pod and Node issues are unavailable in the assigned-node view.'
+                : data.attentionLowerBound
+                ? 'No active GPU Pod or Node issues observed in readable scope.'`,
+  },
+
+  // CronHPA 删除的后续清理失败不覆盖原删除结果，通过通知单独提示。
+  {
+    file: 'web/src/api/client.ts',
+    find: 'interface DeleteResourceResult {',
+    replace: 'interface DeleteResourceResult {\n  cleanupWarning?: string;',
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: '  if (result.deletionTimestamp) return { message: "Deleting…", type: "info" };\n  return { message: "Resource deleted", type: "success" };',
+    replace: '  if (result.deletionTimestamp) return { message: "Deleting…", type: "info", detail: result.cleanupWarning };\n  if (typeof result.cleanupWarning === "string") return { message: "Deletion accepted; replica cleanup not confirmed", type: "info", detail: result.cleanupWarning };\n  return { message: "Resource deleted", type: "success" };',
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: 'type: "info", detail: result.observationError };\n  }\n  if (result.pendingFinalizers?.length)',
+    replace: 'type: "info", detail: result.cleanupWarning || result.observationError };\n  }\n  if (result.pendingFinalizers?.length)',
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: 'result.pendingFinalizers.join(", ")}`, type: "info" };',
+    replace: 'result.pendingFinalizers.join(", ")}`, type: "info", detail: result.cleanupWarning };',
+  },
+  // 已分配节点使用原生列表与详情；可见范围与原生 Node RBAC 无关。
+  // 批量 UI 原本展开成独立写请求。按钮对所有人常显（含双人审批集群），
+  // 只给批量调用打标，由网关在 apply 时用实时策略拦截（400 bulk_write_unsupported）。
+  {
+    file: 'web/src/api/client.ts',
+    find: `return { kind, namespace, name, result: await readDeleteResult(apiFetch(url.toString(), { method: "DELETE" })) };`,
+    replace: `return { kind, namespace, name, result: await readDeleteResult(apiFetch(url.toString(), { method: "DELETE", headers: { "X-Radar-Bulk-Write": "true" } })) };`,
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: `\`\${getApiBase()}/workloads/\${kind}/\${namespace}/\${name}/restart\`,
+            {
+              method: "POST",`,
+    replace: `\`\${getApiBase()}/workloads/\${kind}/\${namespace}/\${name}/restart\`,
+            {
+              method: "POST",
+              headers: { "X-Radar-Bulk-Write": "true" },`,
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: `\`\${getApiBase()}/workloads/\${kind}/\${namespace}/\${name}/scale\`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },`,
+    replace: `\`\${getApiBase()}/workloads/\${kind}/\${namespace}/\${name}/scale\`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Radar-Bulk-Write": "true" },`,
+  },
+
+  // ── 项目节点操作复用原生动作栏和 mutation，单独传入网关能力和目标 UID ──
+  {
+    file: 'web/src/components/workload/WorkloadView.tsx',
+    find: `  const canNodeWrite = useCanNodeWrite()
+  const cordonMutation = useCordonNode()
+  const uncordonMutation = useUncordonNode()
+  const drainMutation = useDrainNode(nodeUID)
+  const { activity: drainActivity } = useNodeDrainActivity(name, nodeUID)
+  const drainPlanMutation = useDrainPlan()
+`,
+    replace: `  const canNodeWrite = useCanNodeWrite()
+  const gatewayNode = useGatewayProjectNodeActions(isCoreNodeTarget(kind, group) ? name : '', nodeUID)
+  const projectUID = gatewayNode.projectRestricted ? nodeUID : ''
+  const cordonMutation = useCordonNode(projectUID)
+  const uncordonMutation = useUncordonNode(projectUID)
+  const drainMutation = useDrainNode(nodeUID, projectUID)
+  const { activity: drainActivity } = useNodeDrainActivity(name, nodeUID)
+  const drainPlanMutation = useDrainPlan(projectUID)
+`,
+  },
+  {
+    file: 'web/src/components/workload/WorkloadView.tsx',
+    find: `    canOpenNodeTerminal: nodeDebug,`,
+    replace: `    canOpenNodeTerminal: !gatewayNode.projectRestricted && nodeDebug,`,
+  },
+
+  {
+    file: 'web/src/components/workload/WorkloadView.tsx',
+    find: `    canNodeWrite,
+    onCordonNode:`,
+    replace: `    canNodeWrite: canNodeWrite && !gatewayNode.projectRestricted,
+    projectNodeActions: gatewayNode.actions ?? undefined,
+    projectNodeScope: gatewayNode.projectRestricted ? JSON.stringify([gatewayNode.connection, name, nodeUID]) : undefined,
+    onCordonNode:`,
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: 'export function useCordonNode() {',
+    replace: 'export function useCordonNode(projectUID = "") {',
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: `const response = await apiFetch(\`\${getApiBase()}/nodes/\${name}/cordon\`, {
+        method: "POST",
+`,
+    replace: `const response = await apiFetch(\`\${getApiBase()}/nodes/\${name}/cordon\`, {
+        method: "POST",
+        headers: projectUID ? { "X-Radar-Node-UID": projectUID } : undefined,
+`,
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: 'export function useUncordonNode() {',
+    replace: 'export function useUncordonNode(projectUID = "") {',
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: `\`\${getApiBase()}/nodes/\${name}/uncordon\`,
+        {
+          method: "POST",
+`,
+    replace: `\`\${getApiBase()}/nodes/\${name}/uncordon\`,
+        {
+          method: "POST",
+          headers: projectUID ? { "X-Radar-Node-UID": projectUID } : undefined,
+`,
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: 'export function useDrainPlan() {',
+    replace: 'export function useDrainPlan(projectUID = "") {',
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: `        fetchJSON<DrainPlan>(drainPlanPath(name), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },`,
+    replace: `        fetchJSON<DrainPlan>(drainPlanPath(name), {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...(projectUID ? { "X-Radar-Node-UID": projectUID } : {}) },`,
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: 'export function useDrainNode(nodeUID = "") {',
+    replace: 'export function useDrainNode(nodeUID = "", projectUID = "") {',
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: `        headers: options ? { "Content-Type": "application/json" } : {},
+        body: options ? JSON.stringify(options) : undefined,`,
+    replace: `        headers: { ...(options ? { "Content-Type": "application/json" } : {}), ...(projectUID ? { "X-Radar-Node-UID": projectUID } : {}) },
+        body: options ? JSON.stringify(options) : undefined,`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/ResourceActionsBar.tsx',
+    find: `          {canNodeWrite && (!nodeLifecycle?.removing || nodeLifecycle.pending) && (`,
+    replace: `          {!nodeLifecycle?.removing && (`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/ResourceActionsBar.tsx',
+    find: `                onUncordonNode && (`,
+    replace: `                (canNodeWrite || projectNodeActions?.uncordon) && onUncordonNode && (`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/ResourceActionsBar.tsx',
+    find: `                onCordonNode && (`,
+    replace: `                (canNodeWrite || projectNodeActions?.cordon) && onCordonNode && (`,
+  },
   // ── packages/k8s-ui/src/components/shared/ResourceActionsBar.tsx：──
   // ── Node 动作条 Cordon 旁的标签管理插槽 ──
   // nodeLabelsAction 由 WorkloadView 传入（GatewayNodeLabelsAction，组件自带
@@ -1006,7 +1873,9 @@ import { GatewayCapacityGate, GatewayNamespaceQuotas } from "@gw/GatewayNamespac
 `,
     replace: `  // Node operations (cordon/uncordon/drain)
   canNodeWrite?: boolean
-  /** Gateway-only slot: the super admin's node label editor, rendered beside Cordon. */
+  projectNodeActions?: { cordon?: boolean; uncordon?: boolean; drain?: boolean }
+  projectNodeScope?: string
+  /** 网关编辑按钮，显示在 Cordon 旁。 */
   nodeLabelsAction?: React.ReactNode
 `,
   },
@@ -1017,7 +1886,7 @@ import { GatewayCapacityGate, GatewayNamespaceQuotas } from "@gw/GatewayNamespac
 `,
     replace: `  onCordonNode, isCordoningNode,
   onUncordonNode, isUncordoningNode,
-  nodeLabelsAction,
+  projectNodeActions, projectNodeScope, nodeLabelsAction,
 `,
   },
   {
@@ -1026,8 +1895,305 @@ import { GatewayCapacityGate, GatewayNamespaceQuotas } from "@gw/GatewayNamespac
 `,
     replace: `              {nodeLabelsAction}
 
-              {onDrainNode && (
+              {(canNodeWrite || projectNodeActions?.drain) && onDrainNode && (
 `,
+  },
+
+  {
+    file: 'packages/k8s-ui/src/components/shared/ResourceActionsBar.tsx',
+    find: `  const [showCordonConfirm, setShowCordonConfirm] = useState(false)
+  const [showDrainConfirm, setShowDrainConfirm] = useState(false)
+  const [drainOptions, setDrainOptions] = useState<DrainDialogOptions>(DEFAULT_DRAIN_DIALOG_OPTIONS)`,
+    replace: `  const [cordonConfirm, setCordonConfirm] = useState<{ scope?: string } | null>(null)
+  const [drainConfirm, setDrainConfirm] = useState<{ scope?: string } | null>(null)
+  const [drainOptions, setDrainOptions] = useState<DrainDialogOptions>(DEFAULT_DRAIN_DIALOG_OPTIONS)
+  const showCordonConfirm = Boolean(cordonConfirm && cordonConfirm.scope === projectNodeScope &&
+    (!projectNodeScope || projectNodeActions?.cordon))
+  const showDrainConfirm = Boolean(drainConfirm && drainConfirm.scope === projectNodeScope &&
+    (!projectNodeScope || projectNodeActions?.drain))
+  if (cordonConfirm && !showCordonConfirm) setCordonConfirm(null)
+  if (drainConfirm && !showDrainConfirm) {
+    setDrainConfirm(null)
+    setDrainOptions(DEFAULT_DRAIN_DIALOG_OPTIONS)
+  }
+  const setShowCordonConfirm = (open: boolean) => setCordonConfirm(open ? { scope: projectNodeScope } : null)
+  const setShowDrainConfirm = (open: boolean) => {
+    if (open && projectNodeScope) onPlanDrainReset?.()
+    setDrainConfirm(open ? { scope: projectNodeScope } : null)
+  }`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/ResourceActionsBar.tsx',
+    find: '  const planSupported = Boolean(onPlanDrain) && !planUnsupported',
+    replace: '  const planSupported = Boolean(projectNodeScope || (onPlanDrain && !planUnsupported))',
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/ResourceActionsBar.tsx',
+    find: `        onConfirm={() => {
+          onCordonNode?.({ name: resource.name })`,
+    replace: `        onConfirm={() => {
+          if (!showCordonConfirm) return
+          onCordonNode?.({ name: resource.name })`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/ResourceActionsBar.tsx',
+    find: `        onConfirm={(opts) => {
+          onDrainNode?.({`,
+    replace: `        onConfirm={(opts) => {
+          if (!showDrainConfirm) return
+          onDrainNode?.({`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/DrainPlanDialog.tsx',
+    find: '      message={planSupported\n        ?',
+    replace: `      message={plan?.hiddenPods !== undefined
+        ? \`Cordon "\${nodeName}" and evict eligible pods on the node. The drain re-lists live state when it runs.\`
+        : planSupported
+        ?`,
+  },
+
+  // ── Drain 的匿名整机汇总不依赖可见 Pod 行数 ──
+  {
+    file: 'packages/k8s-ui/src/components/shared/DrainPlanDialog.tsx',
+    find: `  summary: { evict: number; skip: number; mayBlock: number }
+  pods: DrainPlanPod[]`,
+    replace: `  summary: { evict: number; skip: number; mayBlock: number }
+  hiddenPods?: number
+  emptyDirAtRiskCount?: number
+  pods: DrainPlanPod[]`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/DrainPlanDialog.tsx',
+    find: `  const atRisk = current ? emptyDirPodsAtRisk(current) : []`,
+    replace: `  const atRisk = current ? emptyDirPodsAtRisk(current) : []
+  const hiddenPods = current?.hiddenPods ?? 0
+  const atRiskCount = current?.emptyDirAtRiskCount ?? atRisk.length`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/DrainPlanDialog.tsx',
+    find: `      {planSupported && !loading && !error && current && (
+        <>
+          <div`,
+    replace: `      {planSupported && !loading && !error && current && (
+        <>
+          {current.hiddenPods !== undefined && (
+            <AlertBanner variant="warning" title="Drain may evict pods in other namespaces" />
+          )}
+          <div`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/DrainPlanDialog.tsx',
+    find: `                {current.pods.length === 0 && (`,
+    replace: `                {hiddenPods > 0 && (
+                  <tr>
+                    <td className="px-2 py-3 text-theme-text-secondary" colSpan={3}>Some or all pod details are hidden.</td>
+                  </tr>
+                )}
+                {current.pods.length === 0 && hiddenPods === 0 && (`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/DrainPlanDialog.tsx',
+    find: '            current && atRisk.length > 0',
+    replace: `            current?.emptyDirAtRiskCount !== undefined && atRiskCount > 0
+              ? \`Pods at risk of losing emptyDir data: \${atRiskCount}. That data cannot be recovered.\`
+              : current && atRisk.length > 0`,
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: `    onSuccess: (
+      data: {
+        evictedPods?: string[];
+        skippedPods?: DrainPlanPod[];
+        errors?: string[];
+        pendingPods?: string[];
+        waitedForDeletion?: boolean;
+        outcome?: DrainCompletionOutcome;
+        unconfirmedPods?: string[];
+        verificationError?: string;
+      },`,
+    replace: `    onSuccess: (
+      data: DrainResultData,`,
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: `interface DrainResultData {
+  evictedPods?: string[];`,
+    replace: `interface DrainResultData {
+  counts?: { accepted: number; skipped: number; failed: number; pending: number; unconfirmed: number };
+  evictedPods?: string[];`,
+  },
+  {
+    file: 'web/src/api/client.ts',
+    find: '  const evicted = data.evictedPods?.length ?? 0;',
+    replace: `  if (data.counts) {
+    const { accepted, skipped, failed, pending, unconfirmed } = data.counts;
+    const outcome = data.outcome ?? "unconfirmed";
+    const parts = [
+      \`Accepted evictions: \${accepted}\`,
+      \`Skipped pods: \${skipped}\`,
+      \`Failed evictions: \${failed}\`,
+      \`Pods still on the node: \${pending}\`,
+      \`Unconfirmed pod departures: \${unconfirmed}\`,
+    ];
+    if (data.pendingPods?.length) parts.push(listWithOverflow(data.pendingPods));
+    if (data.unconfirmedPods?.length) parts.push(listWithOverflow(data.unconfirmedPods));
+    if (outcome === "started" || (accepted > 0 && !data.waitedForDeletion)) {
+      parts.push("Eviction requests were accepted; pod deletion has not been confirmed.");
+    } else if (data.waitedForDeletion && accepted > 0 && !pending && !unconfirmed && !data.verificationError) {
+      parts.push("All evicted pods have left the node.");
+    }
+    parts.push(recorded ? "The node was left cordoned." : "The node remains cordoned.");
+    if (outcome === "incomplete" || outcome === "unconfirmed") {
+      parts.push("Do not take the node down until required workloads are removed.");
+    }
+    const titles: Record<DrainCompletionOutcome, string> = {
+      complete: "Drain complete",
+      incomplete: "Drain incomplete",
+      unconfirmed: "Could not confirm drain completion",
+      started: "Evictions started",
+    };
+    const type = outcome === "complete" ? "success" : outcome === "started" ? "info" : failed > 0 ? "error" : "warning";
+    return { title: titles[outcome], detail: parts.join("\\n"), failed: outcome === "incomplete" || outcome === "unconfirmed", type, outcome };
+  }
+  const evicted = data.evictedPods?.length ?? 0;`,
+  },
+
+  // 网关仅给超管保留核心 Node 的通用创建和删除，项目元数据动作仍可使用表格选择。
+  {
+    file: 'web/src/components/resources/ResourcesView.tsx',
+    find: `import { starterFor } from '../../utils/skeleton-yaml'`,
+    replace: `import { starterFor } from '../../utils/skeleton-yaml'
+import { isCoreNode, useGatewayClusterNodeWritesRestricted } from '@gw/useNodeLabelAdmin'`,
+  },
+  {
+    file: 'web/src/components/resources/ResourcesView.tsx',
+    find: `  const [selectedKind, setSelectedKind] = useState<SelectedKindInfo>(null)`,
+    replace: `  const [selectedKind, setSelectedKind] = useState<SelectedKindInfo>(null)
+  const nodeWritesRestricted = useGatewayClusterNodeWritesRestricted()
+  const restrictedNodeKind = nodeWritesRestricted && isCoreNode(selectedKind?.name, selectedKind?.group)`,
+  },
+  {
+    file: 'web/src/components/resources/ResourcesView.tsx',
+    find: `      onCreateResource={handleCreateResource}`,
+    replace: `      onCreateResource={restrictedNodeKind ? undefined : handleCreateResource}
+      enableBulkNodeMetadata={nodeWritesRestricted}`,
+  },
+  {
+    file: 'web/src/components/resources/ResourcesView.tsx',
+    find: `onBulkDelete={isVeleroBackupKind(selectedKind?.name, selectedKind?.group) ?`,
+    replace: `onBulkDelete={restrictedNodeKind || isVeleroBackupKind(selectedKind?.name, selectedKind?.group) ?`,
+  },
+  {
+    file: 'web/src/components/workload/WorkloadView.tsx',
+    find: `  const { data: deleteAccess } = useDeleteAccess(kind, namespace, name, group, !isVeleroBackupKind(kind, group))\n\n`,
+    replace: '',
+  },
+  {
+    file: 'web/src/components/workload/WorkloadView.tsx',
+    find: `  const projectUID = gatewayNode.projectRestricted ? nodeUID : ''`,
+    replace: `  const projectUID = gatewayNode.projectRestricted ? nodeUID : ''
+  const genericDeleteAllowed = !isVeleroBackupKind(kind, group) && !(isCoreNodeTarget(kind, group) && gatewayNode.projectRestricted)
+  const { data: deleteAccess } = useDeleteAccess(kind, namespace, name, group, genericDeleteAllowed)`,
+  },
+  {
+    file: 'web/src/components/workload/WorkloadView.tsx',
+    find: `    onDelete: isVeleroBackupKind(kind, group)
+      ? undefined`,
+    replace: `    onDelete: !genericDeleteAllowed
+      ? undefined`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/resources/ResourcesView.tsx',
+    find: `  onBulkDelete?: (items: BulkResourceItem[]`,
+    replace: `  enableBulkNodeMetadata?: boolean
+  onBulkDelete?: (items: BulkResourceItem[]`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/resources/ResourcesView.tsx',
+    find: `  onBulkDelete,
+  isBulkDeleting = false,`,
+    replace: `  onBulkDelete,
+  enableBulkNodeMetadata = false,
+  isBulkDeleting = false,`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/resources/ResourcesView.tsx',
+    find: `  const canBulkSelect = !isPhone && (onBulkDelete != null || canBulkRestartSelectedKind || canBulkScaleSelectedKind)`,
+    replace: `  const canBulkSelect = !isPhone && (onBulkDelete != null || canBulkRestartSelectedKind || canBulkScaleSelectedKind ||
+    (enableBulkNodeMetadata && selectedKindName === 'nodes' && !selectedKind.group))`,
+  },
+  // 租户节点整机汇总不附逐资源 Pod 数；部分采集不得作为整机占比或余量。
+  {
+    file: 'packages/k8s-ui/src/types/core.ts',
+    find: `interface NodeAllocatedResourcesBase {
+  node: string`,
+    replace: `interface NodeAllocatedResourcesBase {
+  assignedNode?: boolean
+  node: string`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/resources/renderers/NodeRenderer.tsx',
+    find: `  const remaining = exactIntMath ? allocNum - reqNum : undefined
+
+  const podCount = allocated?.requestingPods?.[row.key] ?? 0
+  const coverageDetail = allocated && allocated.certainty !== 'exact'
+    ? describeNodePodCoverage(allocated.certainty, allocated.podCoverage, allocated.certainty === 'lower_bound' ? remaining : undefined)
+    : undefined`,
+    replace: `  const assignedLowerBound = allocated?.assignedNode === true && allocated.certainty === 'lower_bound'
+  const remaining = exactIntMath && !assignedLowerBound ? allocNum - reqNum : undefined
+
+  const podCount = allocated?.requestingPods?.[row.key] ?? 0
+  const coverageDetail = assignedLowerBound
+    ? 'Scheduled requests are a lower bound, not a whole-node total.'
+    : allocated && allocated.certainty !== 'exact'
+      ? describeNodePodCoverage(allocated.certainty, allocated.podCoverage, allocated.certainty === 'lower_bound' ? remaining : undefined)
+      : undefined`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/resources/renderers/NodeRenderer.tsx',
+    find: `  } else if (allocated?.certainty === 'exact') {
+    sourceCaption =`,
+    replace: `  } else if (allocated?.assignedNode && allocated.certainty !== 'unknown') {
+    sourceCaption = 'from scheduled Pod requests'
+  } else if (allocated?.certainty === 'exact') {
+    sourceCaption =`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/resources/renderers/NodeRenderer.tsx',
+    find: `            <CertaintyGlyph certainty="unknown" title={coverageDetail} />
+            <span>{allocStr ? \`of \${allocStr}\` : '–'}</span>`,
+    replace: `            <CertaintyGlyph certainty="unknown" title={coverageDetail} />
+            <span>{allocated.assignedNode ? 'Unavailable' : allocStr ? \`of \${allocStr}\` : '–'}</span>`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/resources/renderers/NodeRenderer.tsx',
+    find: `            <CertaintyGlyph certainty="lower_bound" title={coverageDetail} />
+            <span>{allocStr ? \`\${rawRequested} of \${allocStr}\` : rawRequested}</span>`,
+    replace: `            <CertaintyGlyph certainty="lower_bound" title={coverageDetail} />
+            <span>{!assignedLowerBound && allocStr ? \`\${rawRequested} of \${allocStr}\` : rawRequested}</span>`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/resources/renderers/NodeRenderer.tsx',
+    find: `      <DeviceMeter
+        label={row.key}
+        allocatable={allocNum}
+        requested={reqNum}
+        certainty={allocated?.certainty}
+        isShared={Boolean(sharingLabel)}
+        unsupported={Boolean(allocatedUnsupported)}
+        unavailable={Boolean(allocatedUnavailable)}
+      />`,
+    replace: `      {!assignedLowerBound && (
+        <DeviceMeter
+          label={row.key}
+          allocatable={allocNum}
+          requested={reqNum}
+          certainty={allocated?.certainty}
+          isShared={Boolean(sharingLabel)}
+          unsupported={Boolean(allocatedUnsupported)}
+          unavailable={Boolean(allocatedUnavailable)}
+        />
+      )}`,
   },
 
   // ── packages/k8s-ui/src/components/resources/ResourcesView.tsx：──
@@ -1086,7 +2252,10 @@ import { seedNodeNamespaceColumn } from '@gw/nodeLabelColumn'
 `,
     replace: `            {/* Gateway-only: bulk node labeling beside Delete (standalone Radar renders nothing). */}
             {selectedKind.name.toLowerCase() === 'nodes' && !selectedKind.group && (
-              <GatewayBulkNodeLabels nodes={checkedItems.map(r => r.metadata?.name ?? '').filter(Boolean)} />
+              <GatewayBulkNodeLabels
+                nodes={checkedItems.map(r => r.metadata?.name ?? '').filter(Boolean)}
+                projectTargets={checkedItems.map(r => ({ name: r.metadata?.name ?? '', uid: r.metadata?.uid ?? '' }))}
+              />
             )}
             {onBulkDelete && (
 `,
@@ -1363,7 +2532,7 @@ const HOST_GROUP_PADDING = {
     file: 'packages/k8s-ui/src/components/topology/layout.ts',
     find: `        const minWidth = Math.max(500, groupKey.length * 16 + 200)`,
     replace: `        const minWidth = groupingMode === 'host'
-          ? Math.max(240, ...groupChildren.map(c => c.width)) + HOST_GROUP_PADDING.left + HOST_GROUP_PADDING.right
+          ? Math.max(240, ...groupChildren.map(c => c.width ?? 0)) + HOST_GROUP_PADDING.left + HOST_GROUP_PADDING.right
           : Math.max(500, groupKey.length * 16 + 200)`,
   },
   {
@@ -1436,17 +2605,10 @@ const HOST_GROUP_PADDING = {
     replace: `          {groupingMode !== 'none' && groupingMode !== 'host' && (`,
   },
   {
-    file: 'packages/k8s-ui/src/components/topology/internet-groups.ts',
-    find: `  if (groupMode === 'none') return { nodes, edges }`,
-    replace: `  // By Domain keeps the single Internet node: its edges to each collapsed
-  // host group dedupe to one arrow per domain downstream.
-  if (groupMode === 'none' || groupMode === 'host') return { nodes, edges }`,
-  },
-  {
     file: 'packages/k8s-ui/src/components/topology/TopologyGraph.tsx',
-    find: `import { splitInternetByGroup } from './internet-groups'
+    find: `import { GroupNode } from './GroupNode'
 `,
-    replace: `import { splitInternetByGroup } from './internet-groups'
+    replace: `import { GroupNode } from './GroupNode'
 import { hostDefaultLevels } from '@gw/hostGrouping'
 `,
   },
@@ -1700,76 +2862,56 @@ import { SetNetworkPolicyAction } from '@gw/CreateNetworkPolicyAction'
   },
   {
     file: 'web/src/components/workload/WorkloadView.tsx',
-    find: `setServiceAction: <SetServiceAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} />,
+    find: `setServiceAction: gatewayWorkloadWriteAllowed ? <SetServiceAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} /> : undefined,
 `,
-    replace: `setServiceAction: <SetServiceAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} />,
-      setNetworkPolicyAction: <SetNetworkPolicyAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} />,
+    replace: `setServiceAction: gatewayWorkloadWriteAllowed ? <SetServiceAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} /> : undefined,
+      setNetworkPolicyAction: gatewayWorkloadWriteAllowed ? <SetNetworkPolicyAction data={resource} namespace={namespace} name={name} onOpenResource={navigateToResource} /> : undefined,
 `,
   },
   // 拓扑工具栏：TopologyCanvas 新增 networkPolicyAction 插槽，App 传入全局向导。
   {
     file: 'web/src/components/topology/TopologyCanvas.tsx',
-    find: `import { useState, type Dispatch, type SetStateAction } from 'react'`,
-    replace: `import { useState, type Dispatch, type SetStateAction, type ReactNode } from 'react'`,
+    find: `type Dispatch, type SetStateAction } from 'react'`,
+    replace: `type Dispatch, type SetStateAction, type ReactNode } from 'react'`,
   },
   {
     file: 'web/src/components/topology/TopologyCanvas.tsx',
     find: `  connectionState?: FreshnessConnection
-}`,
+  clusterKey?: string`,
     replace: `  connectionState?: FreshnessConnection
   /** Guided network policy creation (gateway host), rendered beside the topology controls. */
   networkPolicyAction?: ReactNode
-}`,
+  clusterKey?: string`,
   },
   {
     file: 'web/src/components/topology/TopologyCanvas.tsx',
     find: `  connectionState,
-}: TopologyCanvasProps) {`,
+  clusterKey,`,
     replace: `  connectionState,
   networkPolicyAction,
-}: TopologyCanvasProps) {`,
+  clusterKey,`,
   },
   {
     file: 'web/src/components/topology/TopologyCanvas.tsx',
-    find: `            <TopologyControls
-              viewMode={topologyMode}
-              onViewModeChange={onTopologyModeChange}
-              groupingMode={groupingMode}
-              onGroupingModeChange={onGroupingModeChange}
-              showNoGrouping={hasNamespaceFilter}
-              showPolicyEffect={showPolicyEffect}
-              onShowPolicyEffectChange={onShowPolicyEffectChange}
-              showFleetMode={showFleetMode}
-              onNavigateToTraffic={onNavigateToTraffic}
+    find: `              onNavigateToTraffic={onNavigateToTraffic}
               leadingSlot={
                 <FreshnessControl
                   mode="auto"
                   paused={topologyPaused}
                   connectionState={connectionState}
                 />
-              }
-            />`,
-    replace: `            <div className="pointer-events-auto flex items-center gap-2 phone:flex-wrap">
-            {networkPolicyAction}
-            <TopologyControls
-              viewMode={topologyMode}
-              onViewModeChange={onTopologyModeChange}
-              groupingMode={groupingMode}
-              onGroupingModeChange={onGroupingModeChange}
-              showNoGrouping={hasNamespaceFilter}
-              showPolicyEffect={showPolicyEffect}
-              onShowPolicyEffectChange={onShowPolicyEffectChange}
-              showFleetMode={showFleetMode}
-              onNavigateToTraffic={onNavigateToTraffic}
+              }`,
+    replace: `              onNavigateToTraffic={onNavigateToTraffic}
               leadingSlot={
-                <FreshnessControl
-                  mode="auto"
-                  paused={topologyPaused}
-                  connectionState={connectionState}
-                />
-              }
-            />
-            </div>`,
+                <div className="flex items-center gap-2">
+                  {networkPolicyAction}
+                  <FreshnessControl
+                    mode="auto"
+                    paused={topologyPaused}
+                    connectionState={connectionState}
+                  />
+                </div>
+              }`,
   },
   {
     file: 'web/src/App.tsx',
@@ -1782,10 +2924,10 @@ import { CreateNetworkPolicyAction } from '@gw/CreateNetworkPolicyAction'
   {
     file: 'web/src/App.tsx',
     find: `                connectionState={connection.state}
-              />`,
+                clusterKey={activeClusterKey}`,
     replace: `                connectionState={connection.state}
                 networkPolicyAction={<CreateNetworkPolicyAction namespaces={namespaces} onOpenResource={navigateToResource} />}
-              />`,
+                clusterKey={activeClusterKey}`,
   },
 
   // ── ACK 成本源标签：网关注入的 Cost V2 数据带 source:"ack" ──
@@ -1911,6 +3053,21 @@ export const hideCommunityPatches: SourcePatch[] = [
             {reportOpened ? <Check className="w-3.5 h-3.5" /> : <ExternalLink className="w-3.5 h-3.5" />}
             {reportOpened ? 'Opened!' : 'Report Bug'}
           </button>
+`,
+    replace: '',
+  },
+  // 权限弹窗：仅隐藏指向上游 RBAC 文档的外链
+  {
+    file: 'web/src/components/settings/MyPermissionsDialog.tsx',
+    find: `      <a
+        href="https://radarhq.io/docs/cloud/rbac"
+        target="_blank"
+        rel="noreferrer"
+        className="inline-flex items-center gap-1 text-xs text-accent-text hover:underline mt-2"
+      >
+        How to get access
+        <ExternalLink className="w-3 h-3" />
+      </a>
 `,
     replace: '',
   },

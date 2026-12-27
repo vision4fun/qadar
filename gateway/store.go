@@ -19,6 +19,7 @@ type clusterRepo interface {
 	ListClusters() ([]ClusterRecord, error)
 	AddCluster(rec ClusterRecord) error
 	UpdateCluster(rec ClusterRecord) error
+	MarkClusterRemoving(name string) error
 	DeleteCluster(name string) error
 
 	// Super admins gate cluster adoption/removal and admin management, and
@@ -27,13 +28,14 @@ type clusterRepo interface {
 	IsAdmin(username string) (bool, error)
 	AddAdmin(username string) error
 	RemoveAdmin(username string) error
-	BootstrapAdmin(username string) (bool, error)
 
 	// User–project–namespace grants (store_grants.go): the desired state the
 	// gateway reconciles into per-namespace RoleBindings (grants_rbac.go).
 	// Projects are cluster-scoped: a project lives in exactly one adopted
 	// cluster and its members reach its namespaces at their own role.
-	TouchUser(username string) error
+	RecordLogin(username string, groups []string, desired map[[2]string]string) (bool, error)
+	IdentityGroups(username string) ([]string, error)
+	SetUserDisabled(username string, disabled bool) error
 	ListUsers() ([]KnownUser, error)
 	ListProjects() ([]Project, error)
 	CreateProject(cluster, name, description string) error
@@ -48,9 +50,9 @@ type clusterRepo interface {
 	SetUserNamespace(username, cluster, namespace, role string) error
 	RemoveUserNamespace(username, cluster, namespace string) error
 	EffectiveGrants(cluster string) ([]EffectiveGrant, error)
+	ProjectOpsNamespaces(ctx context.Context, cluster, username string) (map[string]bool, error)
 	UserClusters(username string) ([]string, error)
 	GrantsFingerprint() (string, error)
-	ReconcileSSOMemberships(username string, desired map[[2]string]string) (bool, error)
 
 	// Namespace quota expansion requests (store_quota.go): users ask, super
 	// admins review, approval writes the ResourceQuota via the gateway's own
@@ -69,16 +71,17 @@ type clusterRepo interface {
 	CreateApplyRequest(req ApplyRequest) (ApplyRequest, error)
 	ListApplyRequests(requester string) ([]ApplyRequest, error)
 	GetApplyRequest(id int64) (ApplyRequest, error)
-	ReviewApplyRequest(id int64, status, reviewer, comment, applyError string) error
+	DecideApplyRequest(id int64, status, reviewer, comment string) error
+	FinishApplyRequest(id int64, status, applyError string) error
 	CancelApplyRequest(id int64, username string, isAdmin bool) error
 
 	// Personal access tokens (store_tokens.go): long-lived bearer credentials
 	// for API/MCP clients, resolved back to the issuing user on the data plane.
 	// Rows are revocable state — deleting one kills the credential immediately.
-	CreateToken(username, name string, groups []string, expiresAt *time.Time) (APIToken, string, error)
+	CreateToken(username, name string, expiresAt time.Time) (APIToken, string, error)
 	ListTokens(username string) ([]APIToken, error)
 	DeleteToken(id, username string) error
-	TokenByHash(hash string) (APIToken, []string, error)
+	TokenByHash(hash string) (APIToken, error)
 	TouchToken(hash string) error
 
 	// Gateway-wide ACR connection (store_acr.go): one JSON blob in
@@ -136,6 +139,8 @@ func (s *pgStore) migrate(ctx context.Context) error {
 	for _, stmt := range []string{
 		`CREATE TABLE IF NOT EXISTS radar_mc_clusters (
 			name       TEXT PRIMARY KEY,
+			timeline_id TEXT NOT NULL UNIQUE,
+			removing BOOLEAN NOT NULL DEFAULT false,
 			kubeconfig TEXT NOT NULL,
 			context    TEXT NOT NULL DEFAULT '',
 			created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -152,6 +157,10 @@ func (s *pgStore) migrate(ctx context.Context) error {
 		// flags, never part of the child's launch configuration.
 		`ALTER TABLE radar_mc_clusters ADD COLUMN IF NOT EXISTS production BOOLEAN NOT NULL DEFAULT FALSE`,
 		`ALTER TABLE radar_mc_clusters ADD COLUMN IF NOT EXISTS confirm_policy TEXT NOT NULL DEFAULT ''`,
+		// Per-cluster ops PodSecurity gate exemption (config.go OpsPSAExempt).
+		// Default FALSE keeps the gate enforced for existing and new clusters;
+		// only an explicit super-admin opt-in relaxes it. Gateway-side state.
+		`ALTER TABLE radar_mc_clusters ADD COLUMN IF NOT EXISTS ops_psa_exempt BOOLEAN NOT NULL DEFAULT FALSE`,
 		// Per-cluster child launch parameter overrides (childparams.go).
 		// Only whitelisted keys with non-empty values land here; cluster
 		// removal cascades the rows.
@@ -179,7 +188,9 @@ func (s *pgStore) migrate(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS radar_mc_users (
 			username      TEXT PRIMARY KEY,
 			created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-			last_login_at TIMESTAMPTZ NOT NULL DEFAULT now()
+			last_login_at TIMESTAMPTZ,
+			identity_groups JSONB,
+			disabled BOOLEAN NOT NULL DEFAULT false
 		)`,
 		`CREATE TABLE IF NOT EXISTS radar_mc_projects (
 			cluster     TEXT NOT NULL REFERENCES radar_mc_clusters(name) ON DELETE CASCADE,
@@ -234,7 +245,7 @@ func (s *pgStore) migrate(ctx context.Context) error {
 			ON radar_mc_quota_requests (cluster, namespace, quota_name) WHERE status = 'pending'`,
 		// Production write approvals (store_apply_requests.go). The request is
 		// stored verbatim (method/path/query/body) so approval can replay it
-		// byte-for-byte as the reviewer. The partial unique index keeps one
+		// byte-for-byte as the requester. The partial unique index keeps one
 		// pending row per identical ask, so repeated clicks reuse the same
 		// approval instead of queueing duplicates. Cluster removal cascades.
 		`CREATE TABLE IF NOT EXISTS radar_mc_apply_requests (
@@ -249,7 +260,7 @@ func (s *pgStore) migrate(ctx context.Context) error {
 			body_hash      TEXT NOT NULL,
 			namespaces     TEXT NOT NULL DEFAULT '[]',
 			summary        TEXT NOT NULL DEFAULT '',
-			status         TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','applied','rejected','failed','cancelled')),
+			status         TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','executing','applied','rejected','failed','unknown','cancelled')),
 			reviewer       TEXT NOT NULL DEFAULT '',
 			review_comment TEXT NOT NULL DEFAULT '',
 			apply_error    TEXT NOT NULL DEFAULT '',
@@ -260,16 +271,14 @@ func (s *pgStore) migrate(ctx context.Context) error {
 			ON radar_mc_apply_requests (cluster, requester, method, path, query, body_hash) WHERE status = 'pending'`,
 		// Personal access tokens (store_tokens.go). Only the SHA-256 hash is
 		// stored; id is the hash's first 12 hex chars, the public handle for
-		// list/revoke. groups snapshots the issuing session's OIDC groups so
-		// the token impersonates exactly the identity that created it.
+		// list/revoke.
 		`CREATE TABLE IF NOT EXISTS radar_mc_tokens (
 			token_hash   TEXT PRIMARY KEY,
 			id           TEXT NOT NULL UNIQUE,
 			username     TEXT NOT NULL,
 			name         TEXT NOT NULL,
-			groups       TEXT NOT NULL DEFAULT '[]',
 			created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-			expires_at   TIMESTAMPTZ,
+			expires_at   TIMESTAMPTZ NOT NULL,
 			last_used_at TIMESTAMPTZ
 		)`,
 		`CREATE INDEX IF NOT EXISTS radar_mc_tokens_username ON radar_mc_tokens (username)`,
@@ -363,7 +372,7 @@ func (s *pgStore) migrateClusterScopedProjects(ctx context.Context) error {
 }
 
 func (s *pgStore) ListClusters() ([]ClusterRecord, error) {
-	rows, err := s.db.Query(`SELECT name, kubeconfig, context, prometheus_url, prometheus_header, prometheus_single_cluster, prometheus_cluster_label, created_at, production, confirm_policy FROM radar_mc_clusters ORDER BY created_at, name`)
+	rows, err := s.db.Query(`SELECT name, timeline_id, removing, kubeconfig, context, prometheus_url, prometheus_header, prometheus_single_cluster, prometheus_cluster_label, created_at, production, confirm_policy, ops_psa_exempt FROM radar_mc_clusters ORDER BY created_at, name`)
 	if err != nil {
 		return nil, err
 	}
@@ -371,7 +380,7 @@ func (s *pgStore) ListClusters() ([]ClusterRecord, error) {
 	var out []ClusterRecord
 	for rows.Next() {
 		var rec ClusterRecord
-		if err := rows.Scan(&rec.Name, &rec.Kubeconfig, &rec.Context, &rec.PrometheusURL, &rec.PrometheusHeader, &rec.PrometheusSingleCluster, &rec.PrometheusClusterLabel, &rec.CreatedAt, &rec.Production, &rec.ConfirmPolicy); err != nil {
+		if err := rows.Scan(&rec.Name, &rec.TimelineID, &rec.Removing, &rec.Kubeconfig, &rec.Context, &rec.PrometheusURL, &rec.PrometheusHeader, &rec.PrometheusSingleCluster, &rec.PrometheusClusterLabel, &rec.CreatedAt, &rec.Production, &rec.ConfirmPolicy, &rec.OpsPSAExempt); err != nil {
 			return nil, err
 		}
 		out = append(out, rec)
@@ -381,8 +390,8 @@ func (s *pgStore) ListClusters() ([]ClusterRecord, error) {
 
 func (s *pgStore) AddCluster(rec ClusterRecord) error {
 	_, err := s.db.Exec(
-		`INSERT INTO radar_mc_clusters (name, kubeconfig, context, prometheus_url, prometheus_header, prometheus_single_cluster, prometheus_cluster_label, production, confirm_policy) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-		rec.Name, rec.Kubeconfig, rec.Context, rec.PrometheusURL, rec.PrometheusHeader, rec.PrometheusSingleCluster, rec.PrometheusClusterLabel, rec.Production, rec.ConfirmPolicy)
+		`INSERT INTO radar_mc_clusters (name, kubeconfig, context, prometheus_url, prometheus_header, prometheus_single_cluster, prometheus_cluster_label, production, confirm_policy, ops_psa_exempt, timeline_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+		rec.Name, rec.Kubeconfig, rec.Context, rec.PrometheusURL, rec.PrometheusHeader, rec.PrometheusSingleCluster, rec.PrometheusClusterLabel, rec.Production, rec.ConfirmPolicy, rec.OpsPSAExempt, rec.TimelineID)
 	if err != nil {
 		return err // unique violation surfaces as "duplicate key" — mapped to 409 by the API
 	}
@@ -394,8 +403,8 @@ func (s *pgStore) AddCluster(rec ClusterRecord) error {
 // production write-protection flags). sql.ErrNoRows means unknown cluster.
 func (s *pgStore) UpdateCluster(rec ClusterRecord) error {
 	res, err := s.db.Exec(
-		`UPDATE radar_mc_clusters SET context = $2, prometheus_url = $3, prometheus_header = $4, production = $5, confirm_policy = $6, kubeconfig = $7, prometheus_single_cluster = $8, prometheus_cluster_label = $9 WHERE name = $1`,
-		rec.Name, rec.Context, rec.PrometheusURL, rec.PrometheusHeader, rec.Production, rec.ConfirmPolicy, rec.Kubeconfig, rec.PrometheusSingleCluster, rec.PrometheusClusterLabel)
+		`UPDATE radar_mc_clusters SET context = $2, prometheus_url = $3, prometheus_header = $4, production = $5, confirm_policy = $6, kubeconfig = $7, prometheus_single_cluster = $8, prometheus_cluster_label = $9, ops_psa_exempt = $10 WHERE name = $1 AND NOT removing`,
+		rec.Name, rec.Context, rec.PrometheusURL, rec.PrometheusHeader, rec.Production, rec.ConfirmPolicy, rec.Kubeconfig, rec.PrometheusSingleCluster, rec.PrometheusClusterLabel, rec.OpsPSAExempt)
 	if err != nil {
 		return err
 	}
@@ -405,37 +414,38 @@ func (s *pgStore) UpdateCluster(rec ClusterRecord) error {
 	return nil
 }
 
-func (s *pgStore) DeleteCluster(name string) error {
-	_, err := s.db.Exec(`DELETE FROM radar_mc_clusters WHERE name = $1`, name)
+func (s *pgStore) MarkClusterRemoving(name string) error {
+	_, err := s.db.Exec(`UPDATE radar_mc_clusters SET removing = true WHERE name = $1`, name)
 	return err
 }
 
-// BootstrapAdmin registers username as super admin only while the table is
-// empty — the first authenticated request after a fresh install owns the
-// gateway. The advisory lock serializes concurrent first requests so exactly
-// one user wins; later callers get false without touching the table.
-func (s *pgStore) BootstrapAdmin(username string) (bool, error) {
-	tx, err := s.db.Begin()
+func (s *pgStore) DeleteCluster(name string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(742101)`); err != nil {
-		return false, err
+	var id string
+	err = tx.QueryRowContext(ctx, `SELECT timeline_id FROM radar_mc_clusters WHERE name = $1 FOR UPDATE`, name).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
 	}
-	res, err := tx.Exec(
-		`INSERT INTO radar_mc_admins (username) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM radar_mc_admins)`, username)
 	if err != nil {
-		return false, err
+		return err
 	}
-	n, err := res.RowsAffected()
+	schema, err := timelineSchema(id)
 	if err != nil {
-		return false, err
+		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return false, err
+	if _, err := tx.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`); err != nil {
+		return fmt.Errorf("cleanup timeline: %w", err)
 	}
-	return n > 0, nil
+	if _, err := tx.ExecContext(ctx, `DELETE FROM radar_mc_clusters WHERE name = $1`, name); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *pgStore) ListAdmins() ([]string, error) {
@@ -539,21 +549,25 @@ func (s *pgStore) loadOrCreateSecret() (string, error) {
 	return secret, nil
 }
 
-// cleanupTimeline drops the removed cluster's timeline history. Guarded by
-// to_regclass: a fresh database where no child ever ran has no timeline
-// tables yet. Seen-resource keys are content hashes without a context column
-// and are left to age out with the events that referenced them.
-func (s *pgStore) cleanupTimeline(clusterContext string) error {
-	if clusterContext == "" {
-		return nil
+func newTimelineID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
 	}
-	var exists bool
-	if err := s.db.QueryRow(`SELECT to_regclass('radar_timeline_events') IS NOT NULL`).Scan(&exists); err != nil {
-		return err
+	return hex.EncodeToString(raw[:]), nil
+}
+
+func timelineSchema(id string) (string, error) {
+	raw, err := hex.DecodeString(id)
+	if err != nil || len(raw) != 16 || hex.EncodeToString(raw) != id {
+		return "", errors.New("invalid Timeline ID")
 	}
-	if !exists {
-		return nil
-	}
-	_, err := s.db.Exec(`DELETE FROM radar_timeline_events WHERE cluster_context = $1`, clusterContext)
+	return "radar_tl_" + id, nil
+}
+
+func (s *pgStore) ensureTimelineSchema(schema string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_, err := s.db.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS `+schema)
 	return err
 }

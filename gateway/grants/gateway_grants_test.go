@@ -22,17 +22,31 @@ import (
 // as super admin; fakeKube keeps the RBAC assertions off the network.
 func grantsAPITest(t *testing.T) (*gateway, *supervisor, *memRepo) {
 	t.Helper()
+	return grantsAPITestWithUnavailableCluster(t, "")
+}
+
+func grantsAPITestWithUnavailableCluster(t *testing.T, unavailableCluster string) (*gateway, *supervisor, *memRepo) {
+	t.Helper()
 	cfg := testConfig(t)
 	cfg.RadarBin = fakeRadarBin(t)
 	repo := newMemRepo()
 	_ = repo.AddAdmin("alice@example.com")
-	sup := runningSupervisor(t, cfg, repo)
-	fakeKube(sup)
+	sup := newSupervisor(cfg, repo)
+	cs := fakeKube(sup)
+	if unavailableCluster != "" {
+		sup.kubeClient = func(rec ClusterRecord) (kubernetes.Interface, error) {
+			if rec.Name == unavailableCluster && rec.TimelineID != "" {
+				return nil, errors.New("cluster unreachable")
+			}
+			return cs, nil
+		}
+	}
+	startTestSupervisor(t, sup)
 	gw, err := newGateway(sup, cfg.AuthSecret, 4*time.Hour, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sup.addCluster(ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}); err != nil {
+	if err := sup.addCluster(t.Context(), ClusterRecord{Name: "alpha", Kubeconfig: minimalKubeconfig}); err != nil {
 		t.Fatal(err)
 	}
 	return gw, sup, repo
@@ -245,6 +259,84 @@ func TestMyGrantsAPI(t *testing.T) {
 	}
 }
 
+func TestMyGrantsOpsPending(t *testing.T) {
+	gw, sup, repo := grantsAPITest(t)
+	recs, err := repo.ListClusters()
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("clusters = %+v, err = %v", recs, err)
+	}
+	alpha := recs[0]
+	kube, err := sup.kubeClient(alpha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	namespaces := kube.CoreV1().Namespaces()
+	shop, err := namespaces.Create(ctx, protectedNamespace("shop"), metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const existing = "existing@example.com"
+	const pending = "pending@example.com"
+	for _, user := range []string{existing, pending} {
+		if _, err := repo.RecordLogin(user, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := repo.SetUserNamespace(existing, alpha.Name, shop.Name, roleOps); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.syncGrantBindings(alpha); err != nil {
+		t.Fatal(err)
+	}
+	delete(shop.Labels, psaEnforceLabel)
+	shop, err = namespaces.Update(ctx, shop, metav1.UpdateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetUserNamespace(pending, alpha.Name, shop.Name, roleOps); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.syncGrantBindings(alpha); err == nil {
+		t.Fatal("expected PodSecurity gate to block the new ops grant")
+	}
+	if err := repo.AddCluster(ClusterRecord{Name: "beta", Kubeconfig: minimalKubeconfig}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SetUserNamespace(pending, "beta", "other", roleOps); err != nil {
+		t.Fatal(err)
+	}
+
+	read := func(user string) myGrant {
+		t.Helper()
+		res := doJSON(gw, sessionRequestAs("GET", "/api/me/grants?cluster=alpha&username="+existing, user, ""))
+		var body struct {
+			Username string    `json:"username"`
+			Grants   []myGrant `json:"grants"`
+		}
+		if res.Code != http.StatusOK || json.Unmarshal(res.Body.Bytes(), &body) != nil || body.Username != user || len(body.Grants) != 1 {
+			t.Fatalf("my grants for %s = %d %s", user, res.Code, res.Body.String())
+		}
+		return body.Grants[0]
+	}
+	if grant := read(pending); grant.Cluster != "alpha" || grant.Namespace != "shop" || grant.Role != roleOps || !grant.Gated {
+		t.Fatalf("pending grant = %+v", grant)
+	}
+	if grant := read(existing); grant.Gated {
+		t.Fatalf("existing ops binding was marked pending: %+v", grant)
+	}
+	shop.Labels[psaEnforceLabel] = "restricted"
+	if _, err := namespaces.Update(ctx, shop, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.syncGrantBindings(alpha); err != nil {
+		t.Fatal(err)
+	}
+	if grant := read(pending); grant.Gated {
+		t.Fatalf("pending state survived PodSecurity protection: %+v", grant)
+	}
+}
+
 // --- cluster visibility gate -------------------------------------------------
 
 func TestClusterVisibilityGate(t *testing.T) {
@@ -266,7 +358,9 @@ func TestClusterVisibilityGate(t *testing.T) {
 
 	// bob without any grant: API 403, navigation a 403 notice that lists the
 	// clusters (a way out, never a dead end).
-	rec := doJSON(gw, sessionRequestAs("GET", "/c/alpha/api/topology", "bob@example.com", ""))
+	alphaRead := "/c/alpha/api/resources/deployments/shop/web"
+	betaRead := "/c/beta/api/resources/deployments/shop/web"
+	rec := doJSON(gw, sessionRequestAs("GET", alphaRead, "bob@example.com", ""))
 	if rec.Code != 403 {
 		t.Fatalf("bob api code = %d", rec.Code)
 	}
@@ -302,11 +396,11 @@ func TestClusterVisibilityGate(t *testing.T) {
 
 	// A direct grant on alpha opens exactly alpha.
 	_ = repo.SetUserNamespace("bob@example.com", "alpha", "shop", roleReadonly)
-	rec = doJSON(gw, sessionRequestAs("GET", "/c/alpha/api/topology", "bob@example.com", ""))
+	rec = doJSON(gw, sessionRequestAs("GET", alphaRead, "bob@example.com", ""))
 	if rec.Code != 200 {
 		t.Fatalf("granted bob code = %d body = %s", rec.Code, rec.Body.String())
 	}
-	if rec := doJSON(gw, sessionRequestAs("GET", "/c/beta/api/topology", "bob@example.com", "")); rec.Code != 403 {
+	if rec := doJSON(gw, sessionRequestAs("GET", betaRead, "bob@example.com", "")); rec.Code != 403 {
 		t.Fatalf("beta still open: code = %d", rec.Code)
 	}
 	// Navigating to beta (no grant) shows the notice, not a dead end: alpha is
@@ -335,11 +429,11 @@ func TestClusterVisibilityGate(t *testing.T) {
 	_ = repo.CreateProject("beta", "team-b", "")
 	_ = repo.SetProjectMember("beta", "team-b", "bob@example.com", roleReadonly, sourceManual)
 	_ = repo.SetProjectNamespace("beta", "team-b", "shop")
-	if rec := doJSON(gw, sessionRequestAs("GET", "/c/beta/api/topology", "bob@example.com", "")); rec.Code != 200 {
+	if rec := doJSON(gw, sessionRequestAs("GET", betaRead, "bob@example.com", "")); rec.Code != 200 {
 		t.Fatalf("project grant code = %d", rec.Code)
 	}
 	// Super admin reaches everything without any grant row.
-	if rec := doJSON(gw, sessionRequest("GET", "/c/beta/api/topology")); rec.Code != 200 {
+	if rec := doJSON(gw, sessionRequest("GET", betaRead)); rec.Code != 200 {
 		t.Fatalf("admin code = %d", rec.Code)
 	}
 }
@@ -434,7 +528,7 @@ func TestUsersAPI(t *testing.T) {
 	_ = repo.SetProjectMember("alpha", "team-a", "bob@example.com", roleReadonly, sourceManual)
 	_ = repo.SetProjectNamespace("alpha", "team-a", "shop")
 	_ = repo.SetUserNamespace("carol@example.com", "alpha", "logs", roleOps)
-	if err := sup.addCluster(ClusterRecord{Name: "beta", Kubeconfig: minimalKubeconfig}); err != nil {
+	if err := sup.addCluster(t.Context(), ClusterRecord{Name: "beta", Kubeconfig: minimalKubeconfig}); err != nil {
 		t.Fatal(err)
 	}
 	_ = repo.SetUserNamespace("carol@example.com", "beta", "web", roleReadonly)
@@ -478,7 +572,7 @@ func TestUsersAPI(t *testing.T) {
 }
 
 func TestClusterNamespacesAPI(t *testing.T) {
-	gw, sup, _ := grantsAPITest(t)
+	gw, sup, _ := grantsAPITestWithUnavailableCluster(t, "beta")
 	iface, err := sup.kubeClient(ClusterRecord{})
 	if err != nil {
 		t.Fatal(err)
@@ -525,10 +619,10 @@ func TestClusterNamespacesAPI(t *testing.T) {
 	}
 
 	// An unreachable cluster is a 502, never a silent empty list.
-	sup.kubeClient = func(rec ClusterRecord) (kubernetes.Interface, error) {
-		return nil, errors.New("cluster unreachable")
+	if err := sup.addCluster(t.Context(), ClusterRecord{Name: "beta", Kubeconfig: minimalKubeconfig}); err != nil {
+		t.Fatal(err)
 	}
-	if rec := doJSON(gw, sessionRequestAs("GET", "/api/clusters/alpha/namespaces", "alice@example.com", "")); rec.Code != 502 {
+	if rec := doJSON(gw, sessionRequestAs("GET", "/api/clusters/beta/namespaces", "alice@example.com", "")); rec.Code != 502 {
 		t.Fatalf("unreachable code = %d", rec.Code)
 	}
 }
@@ -536,7 +630,7 @@ func TestClusterNamespacesAPI(t *testing.T) {
 // The create-project auto-namespace switch: same-name namespace in the
 // project's own cluster, created when missing, best-effort when unreachable.
 func TestCreateProjectAutoNamespace(t *testing.T) {
-	gw, sup, repo := grantsAPITest(t)
+	gw, sup, repo := grantsAPITestWithUnavailableCluster(t, "beta")
 	iface, err := sup.kubeClient(ClusterRecord{})
 	if err != nil {
 		t.Fatal(err)
@@ -601,14 +695,8 @@ func TestCreateProjectAutoNamespace(t *testing.T) {
 	// An unreachable cluster must not roll back the project: the failure is
 	// reported and the association is still recorded — the binding sync
 	// creates the namespace once the cluster is reachable.
-	if err := sup.addCluster(ClusterRecord{Name: "beta", Kubeconfig: minimalKubeconfig}); err != nil {
+	if err := sup.addCluster(t.Context(), ClusterRecord{Name: "beta", Kubeconfig: minimalKubeconfig}); err != nil {
 		t.Fatal(err)
-	}
-	sup.kubeClient = func(rec ClusterRecord) (kubernetes.Interface, error) {
-		if rec.Name == "beta" {
-			return nil, errors.New("cluster unreachable")
-		}
-		return cs, nil
 	}
 	rec = doJSON(gw, sessionRequestAs("POST", "/api/clusters/beta/projects", "alice@example.com",
 		`{"name":"team-z","autoNamespace":true}`))

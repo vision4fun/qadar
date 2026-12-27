@@ -20,28 +20,27 @@ const radarRoot = path.resolve(here, '../radar')
 // Ask in Slack / Report Bug）。build.sh 默认置 1；显式置 0 还原上游行为。
 const hideCommunity = process.env.RADAR_HIDE_COMMUNITY === '1'
 
-// dev 代理目标：网关监听端口（与根目录 run-gateway.sh 的 PORT 同义）。
+// dev 代理目标：网关监听端口（与根目录 run.sh 的 PORT 同义）。
 const gatewayTarget = `http://localhost:${process.env.GATEWAY_PORT || '9290'}`
 
-// dev 的 index.html 没有服务端 rewriteFrontendIndex 注入，这里按 URL 的
-// /c/<name> 前缀推导 __RADAR_RUNTIME_CONFIG__（等价子进程线上行为）。
-// 不注入 assetBase：dev 资产由 vite 从根路径提供。
-const gatewayRuntimeConfig: Plugin = {
+// 独立前端按当前 URL 选择集群 API，生产静态资源由网关统一托管。
+const assetBase = '/radar-gateway-ui'
+const gatewayRuntimeConfig = (production: boolean): Plugin => ({
   name: 'gateway-runtime-config',
-  apply: 'serve',
   transformIndexHtml() {
     return [
       {
         tag: 'script',
         injectTo: 'head-prepend',
-        children: `(function(){var m=location.pathname.match(/^\\/c\\/[a-z0-9][a-z0-9-]{0,62}/);if(m)window.__RADAR_RUNTIME_CONFIG__={basePath:m[0],apiBase:m[0]+'/api'};})();`,
+        children: `(function(){var m=location.pathname.match(/^\\/c\\/[a-z0-9][a-z0-9-]{0,62}(?=\\/|$)/);if(m)window.__RADAR_RUNTIME_CONFIG__={basePath:m[0],apiBase:m[0]+'/api'${production ? `,assetBase:${JSON.stringify(assetBase)}` : ''}};})();`,
       },
     ]
   },
-}
+})
 
-export default mergeConfig(base, {
-  plugins: [gatewayInject(radarRoot, [...brandPatches, ...(hideCommunity ? hideCommunityPatches : [])]), l10nInject(path.resolve(here, '../l10n')), gatewayRuntimeConfig],
+export default ({ command }: { command: 'serve' | 'build' }) => mergeConfig(base, {
+  base: command === 'build' ? `${assetBase}/` : './',
+  plugins: [gatewayInject(radarRoot, [...brandPatches, ...(hideCommunity ? hideCommunityPatches : [])]), l10nInject(path.resolve(here, '../l10n')), gatewayRuntimeConfig(command === 'build')],
   resolve: {
     alias: {
       // 补丁注入的 import 与被移出的组件都走这两个别名，避免相对路径依赖布局
@@ -56,6 +55,7 @@ export default mergeConfig(base, {
       // 转发子进程时保留原 Host，子进程的 Origin 写检查也要看到 9273。
       '/auth': { target: gatewayTarget, changeOrigin: false },
       '/api': { target: gatewayTarget, changeOrigin: false, ws: true },
+      '^/clusters(\\?|$)': { target: gatewayTarget, changeOrigin: false },
       // 集群实例的 API/登录弹跳（SSE/WS 同路）。HTML 导航不代理——
       // 留给 vite 的 SPA fallback 出 dev index.html，热更新才成立。
       '^/c/[^/]+/(api|auth|health|mcp)(/|\\?|$)': { target: gatewayTarget, changeOrigin: false, ws: true },

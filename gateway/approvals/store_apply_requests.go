@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -13,14 +14,16 @@ import (
 // (REST apply / resource PUT / resource DELETE) aimed at a dual-confirmation
 // production cluster is recorded verbatim at the gateway's proxy boundary
 // instead of being forwarded; a DIFFERENT authorized user approves, and the
-// approval replays the stored request byte-for-byte under the reviewer's own
-// identity — the child's RBAC/impersonation stays honest. The row is the
+// approval replays the stored request byte-for-byte under the requester's
+// current identity. The row is the
 // audit trail: who asked, who decided, what was replayed.
 const (
 	applyStatusPending   = "pending"   // awaiting a second person's review
+	applyStatusExecuting = "executing" // 已认领，不允许其他审批者执行
+	applyStatusUnknown   = "unknown"   // 结果待核对，不允许重放
 	applyStatusApplied   = "applied"   // approved and replayed successfully
 	applyStatusRejected  = "rejected"  // declined by a reviewer
-	applyStatusFailed    = "failed"    // approved but the replay failed; retryable
+	applyStatusFailed    = "failed"    // 明确未完成；同一申请单不可重放
 	applyStatusCancelled = "cancelled" // withdrawn by the requester (or an admin)
 )
 
@@ -123,22 +126,33 @@ func (s *pgStore) GetApplyRequest(id int64) (ApplyRequest, error) {
 	return scanApplyRequest(row)
 }
 
-// ReviewApplyRequest records a reviewer decision. Only pending or failed
-// rows are reviewable (failed = retry the replay); anything else returns
-// sql.ErrNoRows so the API can answer 409 instead of clobbering history.
-func (s *pgStore) ReviewApplyRequest(id int64, status, reviewer, comment, applyError string) error {
-	res, err := s.db.Exec(
-		`UPDATE radar_mc_apply_requests
-		 SET status = $2, reviewer = $3, review_comment = $4, apply_error = $5, reviewed_at = now()
-		 WHERE id = $1 AND status IN ('pending','failed')`,
-		id, status, reviewer, comment, applyError)
+// 认领和撤销竞争同一个 pending 条件；只有认领成功方可以开始执行。
+func (s *pgStore) DecideApplyRequest(id int64, status, reviewer, comment string) error {
+	if status != applyStatusExecuting && status != applyStatusRejected {
+		return fmt.Errorf("invalid approval decision: %s", status)
+	}
+	return applyTransitionResult(s.db.Exec(`UPDATE radar_mc_apply_requests
+		 SET status = $2, reviewer = $3, review_comment = $4, reviewed_at = now()
+		 WHERE id = $1 AND status = 'pending' AND requester <> $3`, id, status, reviewer, comment))
+}
+
+func (s *pgStore) FinishApplyRequest(id int64, status, applyError string) error {
+	if status != applyStatusApplied && status != applyStatusFailed && status != applyStatusUnknown {
+		return fmt.Errorf("invalid approval result: %s", status)
+	}
+	return applyTransitionResult(s.db.Exec(`UPDATE radar_mc_apply_requests SET status = $2, apply_error = $3
+		 WHERE id = $1 AND status = 'executing'`, id, status, applyError))
+}
+
+func applyTransitionResult(res sql.Result, err error) error {
 	if err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
 		return sql.ErrNoRows
 	}
-	return nil
+	return err
 }
 
 // CancelApplyRequest withdraws a pending request. The requester may cancel
@@ -175,6 +189,11 @@ func scanApplyRequest(row applyScanner) (ApplyRequest, error) {
 	}
 	if err := json.Unmarshal([]byte(namespaces), &req.Namespaces); err != nil {
 		return req, err
+	}
+	// 超过执行预算仍未写回结果（例如网关退出），只展示待核对，不接管或重试。
+	if req.Status == applyStatusExecuting && req.ReviewedAt != nil && time.Since(*req.ReviewedAt) > 2*applyExecutionTimeout {
+		req.Status = applyStatusUnknown
+		req.ApplyError = "Execution result was not recorded; inspect the resource before submitting again."
 	}
 	return req, nil
 }

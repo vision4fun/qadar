@@ -543,7 +543,7 @@ describe('AutoscalingAction', () => {
     expect(document.body.textContent).not.toContain('Delete HPA?')
   })
 
-  it('deletes the existing CronHPA with its CRD group', async () => {
+  it('deletes the existing CronHPA without a separate cleanup opt-in', async () => {
     state.apiResources = [cronCRD]
     state.cronhpas = [{
       apiVersion: 'autoscaling.alibabacloud.com/v1beta1', kind: 'CronHorizontalPodAutoscaler',
@@ -553,6 +553,8 @@ describe('AutoscalingAction', () => {
     await openDialog()
     await act(async () => (ariaControl('Delete CronHPA') as HTMLButtonElement).click())
     expect(document.body.textContent).toContain('Delete CronHPA?')
+    expect(document.body.textContent).toContain('automatically clears any leftover ownership')
+    expect(document.body.querySelector('input[type="checkbox"]')).toBeNull()
     await click('Delete')
     expect(state.deletes).toEqual([{ kind: 'cronhorizontalpodautoscalers', group: 'autoscaling.alibabacloud.com', namespace: 'prod', name: 'coffee-cronhpa', uid: 'cu', resourceVersion: '7' }])
   })

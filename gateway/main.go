@@ -7,9 +7,9 @@
 // The same database stores every child's timeline.
 //
 // Local development (run PostgreSQL and Dex yourself — see docs/multicluster.md;
-// run-gateway.sh fills the local Dex test defaults):
+// run.sh fills the local Dex test defaults):
 //
-//	./run-gateway.sh
+//	./run.sh
 //
 // Production (bring your own database and IdP):
 //
@@ -33,6 +33,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -77,7 +78,8 @@ func main() {
 	port := flag.Int("port", 9290, "Gateway listen port")
 	listenAddress := flag.String("listen-address", "127.0.0.1", "Gateway bind address")
 	publicURL := flag.String("public-url", "", "Browser-facing origin of the gateway (default http://localhost:<port>); the OIDC callback is derived from it")
-	radarBin := flag.String("radar-bin", "./radar", "Radar binary to launch per cluster")
+	radarBin := flag.String("radar-bin", "./radar", "Unmodified Radar binary to launch per cluster")
+	frontendDir := flag.String("frontend-dir", "", "Gateway frontend assets (default: radar-web next to the gateway binary)")
 	stateDir := flag.String("state-dir", "", "Per-child state root: pinned kubeconfigs, private HOMEs, logs (default ~/.radar-multicluster)")
 	childPortBase := flag.Int("child-port-base", 9310, "First loopback port considered for children; allocated dynamically upward")
 	authSecret := flag.String("auth-secret", "", "HMAC key signing the gateway session cookie; empty = load or generate one in PostgreSQL (survives restarts)")
@@ -207,6 +209,17 @@ func main() {
 	gw, err := newGateway(sup, cfg.AuthSecret, 4*time.Hour, login)
 	if err != nil {
 		log.Fatalf("[multicluster] %v", err)
+	}
+	if *frontendDir == "" {
+		binary, err := os.Executable()
+		if err != nil {
+			log.Fatalf("[multicluster] locate gateway binary: %v", err)
+		}
+		*frontendDir = filepath.Join(filepath.Dir(binary), "radar-web")
+	}
+	gw.frontend, err = loadGatewayFrontend(os.DirFS(*frontendDir))
+	if err != nil {
+		log.Fatalf("[multicluster] frontend %s: %v", *frontendDir, err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

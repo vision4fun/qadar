@@ -298,7 +298,8 @@ func TestFeishuLogoutClearsSession(t *testing.T) {
 // loginHandler interface (no OIDC handler involved).
 func TestFeishuGatewayRoutes(t *testing.T) {
 	h := feishuTestHandler(t, feishuTokenOK, feishuUserInfoOK)
-	gw, err := newGateway(nil, "test-secret", time.Hour, h)
+	repo := newMemRepo()
+	gw, err := newGateway(newSupervisor(testConfig(t), repo), "test-secret", 4*time.Hour, h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,6 +307,20 @@ func TestFeishuGatewayRoutes(t *testing.T) {
 	gw.ServeHTTP(rec, httptest.NewRequest("GET", "/auth/login", nil))
 	if rec.Code != http.StatusFound || !strings.Contains(rec.Header().Get("Location"), "accounts.feishu.cn") {
 		t.Fatalf("gateway /auth/login code=%d location=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	rec = httptest.NewRecorder()
+	gw.ServeHTTP(rec, feishuLoginThenCallback(t, h))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("callback status=%d: %s", rec.Code, rec.Body)
+	}
+	r := httptest.NewRequest("GET", "/api/admins/me", nil)
+	for _, c := range rec.Result().Cookies() {
+		if c.Value != "" {
+			r.AddCookie(c)
+		}
+	}
+	if session := gw.browserSession(r); session == nil || session.User.Username != "zhangsan@corp.com" || time.Until(sessionDeadline(session)) < 11*time.Hour {
+		t.Fatalf("gateway callback did not persist the identity or issue a bounded session: %+v", session)
 	}
 }
 

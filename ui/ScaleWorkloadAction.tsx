@@ -10,7 +10,7 @@ import { Scale } from 'lucide-react'
 import {
   DialogPortal, Tooltip,
   ReplicaStepper, ReviewedActionDialog, useReviewedActionSession,
-  apiVersionToGroup, manualScaleBlockedReason, replicaScalers,
+  apiVersionToGroup,
   offeredWorkloadWrites, radarCapabilityCopy,
   type Relationships,
 } from '@skyhook-io/k8s-ui'
@@ -19,6 +19,7 @@ import { deriveResourceActionId, resolveReviewedActionMode } from '@skyhook-io/k
 import { resourceKey } from '@skyhook-io/k8s-ui/utils/resource-refs'
 import { useProgressiveRefresh } from '@skyhook-io/k8s-ui/hooks/useProgressiveRefresh'
 import { useQueryClient } from '@tanstack/react-query'
+import { useReplicaScaling } from './workloadTarget'
 import { useScaleWorkload } from '@radar-web/api/client'
 import { useResourceActionAdapter } from '@radar-web/api/resourceActions'
 import { useNamespacedCapabilities } from '@radar-web/contexts/CapabilitiesContext'
@@ -59,18 +60,16 @@ export function ScaleWorkloadAction({ data, apiKind, namespace, relationships }:
     ? undefined
     : radarCapabilityCopy(nsCaps, SCALE_WRITE_KEYS[apiKind])
 
-  const scaleBlockedBy = replicaScalers(relationships?.scalers)
-  const isScaleBlocked = !!scaleBlockedBy?.length
+  const replicaScaling = useReplicaScaling(data, namespace, relationships?.scalers, eligible && canScale)
+  const isScaleBlocked = Boolean(replicaScaling.reason)
   const scaleActionId = deriveResourceActionId({ kind: apiKind, apiVersion: data?.apiVersion, verb: 'scale' })
   const scaleMode = resolveReviewedActionMode(resourceActionAdapter, scaleActionId)
   const scaleUnknown = scaleMode === 'unknown'
   // canScale's presence is the permission signal, as for the drawer's onScale.
   const hasScaleAction = eligible && canScale
-  const scaleDisabledReason = isScaleBlocked
-    ? manualScaleBlockedReason(scaleBlockedBy ?? [])
-    : scaleDeniedReason ?? (scaleUnknown
-      ? (resourceActionAdapter?.blockedReason ?? "Checking this cluster's Radar…")
-      : undefined)
+  const scaleDisabledReason = replicaScaling.reason ?? scaleDeniedReason ?? (scaleUnknown
+    ? (resourceActionAdapter?.blockedReason ?? "Checking this cluster's Radar…")
+    : undefined)
   const isScalable = hasScaleAction && !scaleDisabledReason
 
   // Scale dialog state — mirrors the drawer WorkloadRenderer's session wiring.
