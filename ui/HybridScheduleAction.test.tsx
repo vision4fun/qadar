@@ -160,6 +160,20 @@ describe('HybridScheduleAction', () => {
     expect(container.querySelector('[aria-label="Hybrid scheduling"]')).toBeTruthy()
   })
 
+  it('does not offer replica-based scheduling for a DaemonSet', async () => {
+    await render({ ...deployment, kind: 'DaemonSet' })
+    expect(container.querySelector('[aria-label="Hybrid scheduling"]')).toBeNull()
+  })
+
+  it('previews StatefulSet scale-down by ordinal instead of by resource unit', async () => {
+    await openDialog(statefulSet)
+    expect([...document.body.querySelectorAll('p')].some((p) => p.textContent === 'StatefulSet scales down by Pod ordinal, not by resource unit.')).toBe(true)
+    expect(document.body.textContent).toContain('Verify storage can attach on the selected nodes.')
+    expect(document.body.textContent).not.toContain('Scale-down removes Pods in reverse order.')
+    await click('Review manifest')
+    expect(documents()[0].spec.selector).toEqual({ app: 'db' })
+  })
+
   it('without the CRD the button opens an enablement notice instead of the wizard', async () => {
     state.apiResources = []
     await openDialog()

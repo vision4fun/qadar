@@ -10,6 +10,7 @@ import { Loader2, Trash2 } from 'lucide-react'
 
 interface AcrConfigView {
   configured: boolean
+  globalAvailable?: boolean
   region?: string
   instanceId?: string
   accessKeyId?: string
@@ -22,6 +23,7 @@ async function fetchAcrConfig(): Promise<AcrConfigView> {
   return (await res.json()) as AcrConfigView
 }
 
+const configKey = ['gateway-acr-config'] as const
 const inputClass =
   'w-full rounded-md border border-theme-border bg-theme-surface px-2.5 py-1.5 text-sm text-theme-text-primary ' +
   'placeholder:text-theme-text-disabled focus:border-skyhook-500 focus:outline-none'
@@ -30,7 +32,7 @@ export function GatewayAcrSettings({ active }: { active: boolean }) {
   const queryClient = useQueryClient()
   const { data: cfg } = useQuery({
     // 独立 key：SettingsDialog 常驻 tabpanel 间不得与其他组件串缓存。
-    queryKey: ['gateway-acr-config'],
+    queryKey: configKey,
     queryFn: fetchAcrConfig,
     enabled: active,
     staleTime: 60_000,
@@ -39,6 +41,7 @@ export function GatewayAcrSettings({ active }: { active: boolean }) {
 
   const [region, setRegion] = useState('')
   const [instanceId, setInstanceId] = useState('')
+  const [authMode, setAuthMode] = useState<'local' | 'global'>('local')
   const [accessKeyId, setAccessKeyId] = useState('')
   const [secret, setSecret] = useState('')
   const [registryDomain, setRegistryDomain] = useState('')
@@ -54,15 +57,29 @@ export function GatewayAcrSettings({ active }: { active: boolean }) {
     setRegion(cfg.region ?? '')
     setInstanceId(cfg.instanceId ?? '')
     setAccessKeyId(cfg.accessKeyId ?? '')
+    setAuthMode(!cfg.accessKeyId && (cfg.globalAvailable || cfg.instanceId) ? 'global' : 'local')
     setRegistryDomain(cfg.registryDomain ?? '')
   }, [cfg])
 
   const refresh = () => {
-    void queryClient.invalidateQueries({ queryKey: ['gateway-acr-config'] })
+    void queryClient.invalidateQueries({ queryKey: configKey })
     void queryClient.invalidateQueries({ queryKey: ['gateway-acr-images'] })
   }
 
+  const keyID = accessKeyId.trim()
+  const canKeepSecret = Boolean(keyID && keyID === cfg?.accessKeyId && cfg?.configured)
+  const usingGlobal = authMode === 'global'
+  const canSubmit = Boolean(region.trim() && instanceId.trim() &&
+    (usingGlobal ? cfg?.globalAvailable : keyID && (secret.trim() || canKeepSecret)))
+  const requestBody = () => JSON.stringify({
+    region, instanceId,
+    accessKeyId: usingGlobal ? '' : accessKeyId,
+    accessKeySecret: usingGlobal ? '' : secret,
+    registryDomain,
+  })
+
   const handleSave = async () => {
+    if (!canSubmit || busy || testing || confirming) return
     setBusy(true)
     setError('')
     setNotice('')
@@ -71,9 +88,10 @@ export function GatewayAcrSettings({ active }: { active: boolean }) {
         method: 'PUT',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ region, instanceId, accessKeyId, accessKeySecret: secret, registryDomain }),
+        body: requestBody(),
       })
       if (!res.ok) throw new Error((await res.text()).trim() || `save failed: ${res.status}`)
+      queryClient.setQueryData(configKey, await res.json() as AcrConfigView)
       setSecret('')
       setNotice('Saved.')
       refresh()
@@ -85,6 +103,7 @@ export function GatewayAcrSettings({ active }: { active: boolean }) {
   }
 
   const handleTest = async () => {
+    if (!canSubmit || busy || testing || confirming) return
     setTesting(true)
     setError('')
     setNotice('')
@@ -94,7 +113,7 @@ export function GatewayAcrSettings({ active }: { active: boolean }) {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ region, instanceId, accessKeyId, accessKeySecret: secret, registryDomain }),
+        body: requestBody(),
       })
       if (!res.ok) {
         let detail = (await res.text()).trim()
@@ -126,11 +145,6 @@ export function GatewayAcrSettings({ active }: { active: boolean }) {
       setBusy(false)
     }
   }
-
-  // 表单填齐即可测试：secret 留空时沿用已存值（需已有保存的连接）。
-  const canTest = Boolean(
-    region.trim() && instanceId.trim() && accessKeyId.trim() && (secret.trim() || cfg?.configured),
-  )
 
   return (
     <div>
@@ -164,29 +178,50 @@ export function GatewayAcrSettings({ active }: { active: boolean }) {
             />
           </label>
           <label className="block">
-            <span className="mb-1 block text-xs text-theme-text-secondary">AccessKey ID</span>
-            <input
-              className={inputClass}
-              value={accessKeyId}
-              onChange={e => setAccessKeyId(e.target.value)}
-              placeholder="LTAI…"
-              spellCheck={false}
-              aria-label="ACR AccessKey ID"
-            />
+            <span className="mb-1 block text-xs text-theme-text-secondary">Authentication mode</span>
+            <select className={inputClass} value={authMode} disabled={busy || testing || confirming} onChange={e => {
+              setAuthMode(e.target.value === 'global' ? 'global' : 'local')
+              setError('')
+              setNotice('')
+            }}>
+              <option value="global">Global Aliyun AccessKey</option>
+              <option value="local">Independent AccessKey (AK/SK)</option>
+            </select>
           </label>
-          <label className="block">
-            <span className="mb-1 block text-xs text-theme-text-secondary">AccessKey Secret</span>
-            <input
-              className={inputClass}
-              value={secret}
-              onChange={e => setSecret(e.target.value)}
-              placeholder={cfg?.configured ? 'Leave empty to keep the stored secret' : 'AccessKey Secret'}
-              spellCheck={false}
-              type="password"
-              autoComplete="new-password"
-              aria-label="ACR AccessKey Secret"
-            />
-          </label>
+          {usingGlobal ? (
+            <p className="self-end text-xs text-theme-text-secondary" role="status">
+              {!cfg?.globalAvailable ? 'No global Aliyun AccessKey is configured on the gateway.' : cfg.accessKeyId
+                ? 'Saving with the global AccessKey removes the stored independent credential.'
+                : 'Uses the gateway startup credential.'}
+            </p>
+          ) : (
+            <>
+              <label className="block sm:col-start-1">
+                <span className="mb-1 block text-xs text-theme-text-secondary">AccessKey ID</span>
+                <input
+                  className={inputClass}
+                  value={accessKeyId}
+                  onChange={e => setAccessKeyId(e.target.value)}
+                  placeholder="LTAI…"
+                  spellCheck={false}
+                  aria-label="ACR AccessKey ID"
+                />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-xs text-theme-text-secondary">AccessKey Secret</span>
+                <input
+                  className={inputClass}
+                  value={secret}
+                  onChange={e => setSecret(e.target.value)}
+                  placeholder={canKeepSecret ? 'Leave empty to keep the stored secret' : 'AccessKey Secret'}
+                  spellCheck={false}
+                  type="password"
+                  autoComplete="new-password"
+                  aria-label="ACR AccessKey Secret"
+                />
+              </label>
+            </>
+          )}
         </div>
         <label className="block">
           <span className="mb-1 block text-xs text-theme-text-secondary">Registry domain (optional)</span>
@@ -208,7 +243,7 @@ export function GatewayAcrSettings({ active }: { active: boolean }) {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || testing || confirming || !canSubmit}
             onClick={handleSave}
             className="flex items-center gap-1.5 rounded-md bg-skyhook-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-skyhook-500 disabled:opacity-50"
           >
@@ -217,15 +252,15 @@ export function GatewayAcrSettings({ active }: { active: boolean }) {
           </button>
           <button
             type="button"
-            disabled={testing || busy || !canTest}
+            disabled={testing || busy || confirming || !canSubmit}
             onClick={handleTest}
-            title={canTest ? undefined : 'Fill in region, instance ID, AccessKey ID and secret first'}
+            title={canSubmit ? undefined : 'Fill in region, instance ID and a valid credential first'}
             className="flex items-center gap-1.5 rounded-md border border-theme-border px-3 py-1.5 text-sm text-theme-text-secondary hover:text-theme-text-primary disabled:opacity-50"
           >
             {testing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             Test connection
           </button>
-          {cfg?.configured && (confirming ? (
+          {cfg?.instanceId && (confirming ? (
             <span className="flex items-center gap-2 text-xs">
               <span className="text-theme-text-secondary">Remove the ACR connection?</span>
               <button

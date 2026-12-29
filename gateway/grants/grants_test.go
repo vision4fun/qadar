@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -377,6 +378,60 @@ func (m *memRepo) GrantsFingerprint() (string, error) {
 		fmt.Fprintf(&b, "%s:%s:%s:%s\n", un.username, un.g.Cluster, un.g.Namespace, un.g.Role)
 	}
 	return b.String(), nil
+}
+
+func (m *memRepo) DeleteUser(actor, username string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if actor == username {
+		return errDeleteSelf
+	}
+	_, wasSignedIn := m.identities[username]
+	found := m.users[username] || wasSignedIn
+	for i, name := range m.admins {
+		if name == username {
+			if len(m.admins) == 1 {
+				return errLastAdmin
+			}
+			m.admins = append(m.admins[:i], m.admins[i+1:]...)
+			found = true
+			break
+		}
+	}
+	members := m.members[:0]
+	for _, member := range m.members {
+		if member.Username == username {
+			found = true
+		} else {
+			members = append(members, member)
+		}
+	}
+	m.members = members
+	namespaces := m.userNS[:0]
+	for _, grant := range m.userNS {
+		if grant.username == username {
+			found = true
+		} else {
+			namespaces = append(namespaces, grant)
+		}
+	}
+	m.userNS = namespaces
+	tokens := m.tokens[:0]
+	for _, token := range m.tokens {
+		if token.rec.Username == username {
+			found = true
+		} else {
+			tokens = append(tokens, token)
+		}
+	}
+	m.tokens = tokens
+	if !found {
+		return sql.ErrNoRows
+	}
+	delete(m.identities, username)
+	delete(m.users, username)
+	delete(m.disabled, username)
+	return nil
 }
 
 func (m *memRepo) IdentityGroups(username string) ([]string, error) {
@@ -1420,6 +1475,81 @@ func TestSSORequestsDoNotRestoreRevokedMembership(t *testing.T) {
 	call(pat, 403)
 }
 
+func TestDeleteUserAndSSOReregistration(t *testing.T) {
+	gw, sup, _ := testGatewayWithAdmins(t, "alice@example.com", "bob@example.com")
+	repo := sup.repo
+	const username = "bob@example.com"
+	const endpoint = "/api/users/bob%40example.com"
+	user := &pkgauth.User{Username: username, Groups: []string{"radar:alpha:from-sso"}}
+	if err := gw.recordSSOLogin(user); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{
+		repo.CreateProject("alpha", "manual", ""),
+		repo.SetProjectMember("alpha", "manual", username, roleOps, sourceManual),
+		repo.SetUserNamespace(username, "alpha", "shop", roleOps),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, pat, err := repo.CreateToken(username, "old", time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCookie := sessionRequestAs("GET", "/api/admins/me", username, "")
+	oldPAT := patRequest("GET", "/c/alpha/mcp", pat)
+	call := func(req *http.Request, want int) {
+		t.Helper()
+		if res := doJSON(gw, req.Clone(req.Context())); res.Code != want {
+			t.Fatalf("%s %s = %d, want %d: %s", req.Method, req.URL, res.Code, want, res.Body)
+		}
+	}
+	call(oldCookie, 200)
+	call(httptest.NewRequest("DELETE", endpoint, nil), 401)
+	call(sessionRequestAs("DELETE", endpoint, "carol@example.com", ""), 403)
+	call(sessionRequestAs("DELETE", "/api/users/alice@example.com", "alice@example.com", ""), 409)
+	crossOrigin := sessionRequestAs("DELETE", endpoint, "alice@example.com", "")
+	crossOrigin.Header.Set("Origin", "https://other.example.com")
+	call(crossOrigin, 403)
+	select {
+	case <-sup.rbacReconcileReq:
+	default:
+	}
+	call(sessionRequestAs("DELETE", endpoint, "alice@example.com", ""), 200)
+	select {
+	case <-sup.rbacReconcileReq:
+	default:
+		t.Fatal("deletion did not request background RBAC reconciliation")
+	}
+	call(sessionRequestAs("DELETE", endpoint, "alice@example.com", ""), 404)
+	call(oldCookie, 401)
+	call(oldPAT, 401)
+	if _, err := repo.TokenByHash(hashAPIToken(pat)); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("old PAT still exists: %v", err)
+	}
+	if users, _ := repo.ListUsers(); slices.ContainsFunc(users, func(u KnownUser) bool { return u.Username == username }) {
+		t.Fatalf("deleted account still listed: %v", users)
+	}
+	if err := gw.recordSSOLogin(user); err != nil {
+		t.Fatalf("fresh SSO login: %v", err)
+	}
+	call(oldCookie, 200)
+	call(oldPAT, 401)
+	if admin, _ := repo.IsAdmin(username); admin {
+		t.Fatal("fresh login restored the deleted admin role")
+	}
+	if members, _ := repo.ListProjectMembers("alpha", "manual"); len(members) != 0 {
+		t.Fatalf("manual grants restored: %v", members)
+	}
+	if members, _ := repo.ListProjectMembers("alpha", "from-sso"); len(members) != 1 || members[0].Source != sourceSSO {
+		t.Fatalf("fresh SSO group was not applied: %v", members)
+	}
+	if grants, _ := repo.ListUserNamespaces(username); len(grants) != 0 {
+		t.Fatalf("direct grants restored: %v", grants)
+	}
+}
+
 // TestSSOIdentityPostgres 仅在显式提供空的、可丢弃的数据库时运行。
 func TestSSOIdentityPostgres(t *testing.T) {
 	dsn := os.Getenv("RADAR_EMPTY_TEST_POSTGRES_DSN")
@@ -1497,6 +1627,54 @@ func TestSSOIdentityPostgres(t *testing.T) {
 	}
 	if _, err := repo.RecordLogin(user, nil, nil); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("disabled login = %v", err)
+	}
+	if err := repo.AddAdmin(user); err != nil {
+		t.Fatal(err)
+	}
+	const actor = "admin@example.com"
+	if err := repo.DeleteUser(actor, user); !errors.Is(err, errLastAdmin) {
+		t.Fatalf("last admin deletion: %v", err)
+	}
+	if err := repo.AddAdmin(actor); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{
+		repo.SetUserDisabled(user, false),
+		repo.SetUserNamespace(user, "alpha", "shop", roleOps),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := sessionRequestAs("GET", "/api/admins/me", user, "")
+	if u, _ := gw.authenticate(old, false); u == nil || !slices.Equal(u.Groups, []string{"current"}) {
+		t.Fatalf("Cookie did not resolve to current identity before deletion: %+v", u)
+	}
+	if err := repo.DeleteUser(actor, user); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.IdentityGroups(user); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("deleted identity lookup: %v", err)
+	}
+	if grants, err := repo.ListUserNamespaces(user); err != nil || len(grants) != 0 {
+		t.Fatalf("direct grants after deletion: %v %v", grants, err)
+	}
+	if u, _ := gw.authenticate(old, false); u != nil {
+		t.Fatal("old Cookie authenticated before SSO re-registration")
+	}
+	if _, _, err := repo.CreateToken(user, "stale", time.Now().Add(time.Hour)); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("deleted user issued a PAT: %v", err)
+	}
+	freshGroups := []string{"radar:alpha:sso:ops"}
+	logIn(freshGroups, true, true)
+	if u, _ := gw.authenticate(old, false); u == nil || !slices.Equal(u.Groups, freshGroups) {
+		t.Fatalf("old Cookie did not resolve to current identity after SSO re-registration: %+v", u)
+	}
+	if user, _ := gw.authenticate(patRequest("GET", "/c/alpha/mcp", token), true); user != nil {
+		t.Fatal("deleted PAT authenticated after fresh SSO login")
+	}
+	if members, err := repo.ListProjectMembers("alpha", "manual"); err != nil || len(members) != 0 {
+		t.Fatalf("manual members after deletion and fresh login: %v %v", members, err)
 	}
 }
 

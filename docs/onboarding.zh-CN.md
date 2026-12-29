@@ -19,7 +19,7 @@
 | 部署位置 | 单网关，使用独占主机或隔离网络，不要跑在被纳管集群里 | 共享生产环境须先完成网关到子进程的通道认证 |
 | 状态目录 | 持久化 `--state-dir` | 保存每个子进程的 kubeconfig 和隔离 HOME |
 | 入口 | `--public-url` 用 https，`--listen-address 0.0.0.0 --port 9290` | 钉钉/飞书模式的身份来自服务端 TLS 直连，必须 https |
-| 数据库 | `--postgres-dsn`，必填 | 同一数据库存放网关数据和各子进程 Timeline；账号须能创建和删除专属 Timeline schema |
+| 数据库 | 必配，可用 `--postgres-dsn` 或[环境变量](multicluster.md#postgresql-连接配置) | 同一数据库存放网关数据和各子进程 Timeline；账号须能创建和删除专属 Timeline schema |
 | 登录 | OIDC / 钉钉 / 飞书 三选一 | IdP 侧只登记一个回调 `<public-url>/auth/callback` |
 | 超管 | 上线前用 `admins add <你的邮箱>` 预置 | 空名单不会通过首次登录自动授予超管 |
 | 二进制 | `--radar-bin` 指向 `./build.sh` 产出的 `radar/radar` | 子进程全部绑回环，端口不能对外暴露 |
@@ -141,7 +141,7 @@ Settings → Multi-Cluster（仅超管可见）→ Adopt cluster。一次填好�
 | NetworkPolicy / GlobalNetworkPolicy | Terway ≥ 1.9.4 且启用 NetworkPolicy + Poseidon ≥ 0.5.1（CRD `network.alibabacloud.com/v1beta2`） | 组件管理 → 网络 → Poseidon | [在 ACK 集群使用网络策略](https://help.aliyun.com/zh/ack/ack-managed-and-ack-dedicated/user-guide/use-network-policies) · [ACK GlobalNetworkPolicy](https://help.aliyun.com/zh/ack/ack-managed-and-ack-dedicated/user-guide/using-ack-globalnetworkpolicy) |
 | Set Ingress / Canary（ALB 灰度） | ALB Ingress Controller + `AlbConfig` + `IngressClass alb` | 组件管理 → 网络 → ALB Ingress Controller | [管理 ALB Ingress Controller](https://help.aliyun.com/zh/ack/ack-managed-and-ack-dedicated/user-guide/manage-the-alb-ingress-controller-1) · [ALB Ingress 全量配置字典](https://help.aliyun.com/zh/ack/ack-managed-and-ack-dedicated/user-guide/alb-ingress-configuration-dictionary) · [ALB 灰度发布](https://help.aliyun.com/zh/ack/ack-managed-and-ack-dedicated/user-guide/use-alb-ingresses-to-perform-canary-releases-1) |
 | Rolling Update / To Deployment | Argo Rollouts controller + CRD `rollouts.argoproj.io`（`Rollout`） | Helm，或 ACK One GitOps 组件 | [Argo Rollouts 安装](https://argoproj.github.io/rollouts/installation/) · [ACK One GitOps + Argo Rollouts 金丝雀](https://help.aliyun.com/zh/ack/distributed-cloud-container-platform-for-kubernetes/use-cases/using-argo-rollouts-to-implement-canary-release-based-on-ack) |
-| 镜像级联选择（ACR 企业版） | ACR 企业版实例 + RAM 用户 AK（`cr:Get*`/`List*`） | 网关 Settings → Image registry | [为 RAM 用户授予 ACR 系统策略](https://help.aliyun.com/zh/acr/user-guide/grant-ram-user-system-policy) |
+| 镜像级联选择（ACR 企业版） | ACR 企业版实例 + RAM 用户 AK（仅镜像目录查询所需动作） | 网关 Settings → Image registry | [网关全局凭据与 RAM 最小权限](multicluster.md#阿里云全局凭据) |
 | 私有镜像拉取（数据面，与上一行无关） | `aliyun-acr-credential-helper` 免密组件，或手工 imagePullSecret | 组件管理 → 免密组件 | [配置免密组件同账号拉取 ACR 镜像](https://help.aliyun.com/zh/ack/ack-managed-and-ack-dedicated/user-guide/non-secret-pulling-container-image) |
 | 创建表单的 GPU 共享（`aliyun.com/gpu-mem`） | 云原生 AI 套件 → `ack-ai-installer` + 节点标签 `ack.node.gpu.schedule` | 应用 → 云原生 AI 套件 → 一键部署 | [开启调度功能（独占/共享/拓扑/卡型）](https://help.aliyun.com/zh/ack/ack-managed-and-ack-dedicated/user-guide/enable-scheduling) |
 | 登录与部门自动授权 | 钉钉/飞书企业内部应用（通讯录读 + 邮箱权限）或 OIDC IdP | 开放平台 / IdP | [multicluster.md 钉钉](multicluster.md#钉钉扫码登录无需-oidc-idp) · [飞书](multicluster.md#飞书授权登录无需-oidc-idp) |
@@ -166,17 +166,16 @@ Settings → Multi-Cluster（仅超管可见）→ Adopt cluster。一次填好�
 鉴权规则按官方文档的结论准备凭据：
 
 - V1 实例默认无需鉴权；一旦在设置页点了「生成 token」，就必须带 `Authorization: <Token>`，否则读不到数据。
-- V2 实例默认必须用 AccessKey ID / Secret 做 Basic 鉴权，且该 AK 所属 RAM 用户需拥有 `AliyunPrometheusMetricReadAccess` 或 `AliyunCloudMonitorFullAccess` 系统策略（前者最小权限，推荐）。实例若开启了免密访问则可不带凭据，以控制台设置页为准。
-- Basic 值是 `Basic base64(AccessKeyID:AccessKeySecret)`，也支持 STS（密钥格式 `{Secret}${STSToken}`）。
-- 建议专用 RAM 用户加只读策略，不要用主账号 AK。网关侧凭据只写不读，永不回显，留空提交即保留原值。
+- V2 实例默认用 AccessKey ID / Secret 做 Basic 鉴权。给专用 RAM 用户附加 `AliyunPrometheusMetricReadAccess` 即可，不需要 `AliyunCloudMonitorFullAccess`。实例若开启了免密访问则可不带凭据，以控制台设置页为准。
+- Basic 值是 `Basic base64(AccessKeyID:AccessKeySecret)`，应使用 HTTPS。全局凭据只接收专用 RAM 用户的固定 AK/SK，不接收 STS Token。
+- 网关侧凭据只写不读。V2 可复用[网关启动时加载的全局凭据](multicluster.md#阿里云全局凭据)，或在页面填集群独立凭据。若同一个 RAM 用户还供 ACR 或 ACK Agent 使用，Prometheus 的系统策略仍需单独附加。
 
 ### 4.2 核心步骤
 
 1. 开通采集：ACK 控制台 → 运维管理 → Prometheus 监控 → 安装（Step 1）。
-2. 建 RAM 用户并授权：RAM 控制台 → 身份管理 → 用户 → 创建用户（勾选 OpenAPI 调用访问）→ 新增授权 `AliyunPrometheusMetricReadAccess` → 创建 AccessKey，记下 ID 和 Secret。
+2. 建 RAM 用户并授权：优先使用 [ROS 授权模板](multicluster.md#创建-ram-用户和授权)，确需账号范围读取时，打开「Prometheus V2 指标读取（账号范围）」开关；也可以在 RAM 控制台手动创建专用用户并附加 `AliyunPrometheusMetricReadAccess`。该策略不按实例隔离；授权后在 RAM 控制台创建 AccessKey，安全保存 ID 和 Secret。
 3. 拿地址：云监控控制台 → Prometheus 监控 → 实例列表 → 目标实例（与集群同名）→ 设置 → 复制内网或公网 HTTP API 地址。
-   - 网关 ECS 与集群同 VPC 或已打通，用内网地址，形如 `http://<region>-intranet.arms.aliyuncs.com:9443/api/v1/prometheus/...`。
-   - 否则用公网地址，形如 `https://<region>.arms.aliyuncs.com:9443/api/v1/prometheus/...`。
+   - 使用全局 AccessKey 时，选择控制台提供的官方 HTTPS API 地址。支持 ARMS 的 `https://<地域端点>.arms.aliyuncs.com:9443/api/v1/prometheus/...` 和 SLS 的 `https://<项目>.<地域>.log.aliyuncs.com/prometheus/<项目>/<MetricStore>`；SLS 的域名和路径须使用同一项目名。HTTP 内网地址和自定义域名不能继承全局凭据。
    - 地址末尾不要自己加 `/api/v1/query`，Radar 会自行拼查询路径，填到实例根地址即可。
 4. V1 实例（如仍在用）：设置页生成 Token，网关侧用 `Custom header` 模式粘贴完整的 `Authorization` 值。
 5. 填进网关：Settings → Multi-Cluster → 该集群编辑面板（或纳管表单）→ 关 Auto-discover → 填 URL 和认证模式，见 [4.3](#43-网关侧填法与信任断言)。
@@ -188,7 +187,7 @@ Settings → Multi-Cluster（仅超管可见）→ Adopt cluster。一次填好�
 | --- | --- |
 | `Auto-discover Prometheus` | 默认开。ARMS 托管场景必须关，集群内没有可发现的查询 Service |
 | `Prometheus URL` | 绝对 http(s) 地址。填了 URL 才会带凭据，只有 header 没有 URL 会被拒绝 |
-| `Authentication mode` | `Aliyun AccessKey (AK/SK)` 在浏览器本地算出 `Basic base64(ak:sk)` 再提交，后端只收到成品 header，看不到 AK/SK；`Custom header` 自己粘完整值 |
+| `Authentication mode` | `Global Aliyun AccessKey` 按集群显式继承，仅适用于官方 HTTPS API；`Aliyun AccessKey (AK/SK)` 用独立凭据在浏览器编码为 Basic Header 再提交；`Custom header` 粘贴完整 `Authorization` 值（如 V1 Token） |
 | `Trust single-cluster backend` | 声明这套后端只存本集群指标，替代子进程的自动身份匹配 |
 | `Cluster label`（`cluster=production`） | 共享存储时按标签限定本集群。与上一项互斥，同时给会被 400 拒绝 |
 
@@ -728,18 +727,17 @@ kubectl -n <ns> describe rollout <name>    # 看 steps 推进与暂停状态
 
 ### 11.1 镜像级联选择（网关查 ACR 目录）
 
-官方文档：[为 RAM 用户授予 ACR 系统策略](https://help.aliyun.com/zh/acr/user-guide/grant-ram-user-system-policy)
-
 1. 准备 ACR 企业版实例，个人版不支持这套 OpenAPI 目录查询。
-2. 建 RAM 用户 → 授权 `AliyunContainerRegistryReadOnlyAccess`（即 `cr:Get*` / `cr:List*` / `cr:Pull*`）→ 创建 AccessKey。
-3. 网关 Settings → Image registry 填：
+2. 按[网关全局凭据与 RAM 最小权限](multicluster.md#阿里云全局凭据)为专用 RAM 用户授予 ACR 查询权限并创建 AccessKey。此链路不需要 `cr:Pull*`。
+3. 在网关 Settings → Image registry 填写以下字段。先测试连接再保存；试连只验证命名空间权限，保存后在镜像选择器中展开仓库、Tag，验证其余权限。
 
 | 字段 | 示例 / 说明 |
 | --- | --- |
 | Region | `cn-hangzhou` |
 | Instance ID | `cri-xxxxxxxxxxxxxxxx` |
-| AccessKey ID | RAM 用户的 AK ID |
-| AccessKey Secret | 只写不读，永不回显；留空提交即保留原值 |
+| 鉴权模式 | 选择「全局阿里云 AccessKey」继承网关凭据，或选择「独立 AccessKey（AK/SK）」 |
+| AccessKey ID | 仅独立模式显示，填写 RAM 用户的 AccessKey ID |
+| AccessKey Secret | 仅独立模式显示，只写不读；原 AK ID 未变时可留空沿用已存 Secret |
 | Registry domain (optional) | 可选，留空由 `GetInstanceEndpoint` 取实例公网域名 |
 
 4. 网关调用 `cr/2018-12-01` 的 ListNamespace → ListRepository → ListRepoTag → GetInstanceEndpoint，端点 `https://cr.<region>.aliyuncs.com`，ACS3-HMAC-SHA256（v3）签名，纯标准库实现、无 SDK 依赖。每次都是实时查询，没有库存缓存，ACR 侧新建的仓库和 tag 立刻可见。
@@ -857,7 +855,7 @@ kubectl get nodes <node> -o yaml | grep -E 'aliyun.com/gpu-mem|aliyun.com/gpu-co
 - [ ] 子进程端口（`--child-port-base` 起，默认 9310）只监听回环；不要公开端口。网关运行在独占主机或隔离网络；开放共享生产环境前须先完成通道认证。
 - [ ] 网关 ECS 安全组只放行入口端口（默认 9290）给预期来源，PostgreSQL 不对外。
 - [ ] 超管已用离线 CLI 预置，且至少两名可审批人（生产 `dual` 策略）。
-- [ ] Prometheus 与 ACR 凭据都用专用 RAM 用户加最小只读策略（`AliyunPrometheusMetricReadAccess`、`AliyunContainerRegistryReadOnlyAccess`），不用主账号 AK。
+- [ ] Prometheus V2 与 ACR 凭据使用专用 RAM 用户，按 [RAM 最小权限指引](multicluster.md#创建-ram-用户和授权)授权，不使用主账号 AK。
 - [ ] 节点安全组的 Prometheus 放行规则自己维护，不复用云产品自建安全组，见 [4.4](#44-安全组提醒)。
 - [ ] 纳管凭据权限已按 [1.1](#11-纳管用的-kubeconfig-需要什么权限) 核对；普通用户权限由网关授权体系收窄，不直接发 cluster-admin kubeconfig。
 - [ ] 生产集群已勾 Production 并选定 `confirm` 或 `dual` 策略。

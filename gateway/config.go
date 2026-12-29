@@ -8,20 +8,24 @@
 package main
 
 import (
+	"encoding/base64"
+	"errors"
+	"flag"
 	"fmt"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/skyhook-io/radar/pkg/prom"
 )
 
-// Config is the gateway's startup configuration, built entirely from command
-// line flags (names mirror Radar's own where the concept is the same).
+// Config is the gateway's startup configuration from command line flags and
+// environment variables.
 // Managed clusters are NOT here — they live in the PostgreSQL store.
 type Config struct {
 	// Listen is the gateway's bind address (--listen-address + --port).
@@ -42,10 +46,10 @@ type Config struct {
 	// ChildPortBase is the first loopback port considered for children
 	// (--child-port-base); ports are allocated dynamically from there.
 	ChildPortBase int
-	// PostgresDSN is the shared database (--postgres-dsn, env
-	// RADAR_TIMELINE_POSTGRES_DSN). It stores cluster membership AND every
-	// child's timeline (--timeline-storage=postgres is passed down).
+	// PostgresDSN 是网关和各子进程 Timeline 共用的数据库连接串，
+	// 由 --postgres-dsn 或环境变量解析得到。
 	PostgresDSN string
+	aliyun      aliyunCredentials
 	// OIDC is the gateway's login configuration; children never talk to the IdP.
 	OIDC OIDCConfig
 	// DingTalk is the alternative login mode (--auth-dingtalk-*): the gateway
@@ -66,6 +70,112 @@ type Config struct {
 	// users are still registered on sight so admins can assign projects
 	// manually. Zero value keeps the sync on; see sso_sync.go.
 	NoSSOSync bool
+}
+
+const (
+	postgresDSNEnv      = "RADAR_TIMELINE_POSTGRES_DSN"
+	postgresEnvPrefix   = "RADAR_POSTGRES_"
+	postgresEnvHelp     = postgresDSNEnv + " or " + postgresEnvPrefix + "{HOST,PORT,USER,PASSWORD,DATABASE,SSLMODE}"
+	postgresDSNFlagHelp = "PostgreSQL DSN for the gateway and child timelines. Env: " + postgresEnvHelp
+)
+
+var postgresHostnameRE = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+func resolvePostgresDSN(fs *flag.FlagSet) (string, error) {
+	// 显式 flag 优先，包括显式空值（报错，不连接环境变量指向的数据库）。
+	var explicit *flag.Flag
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "postgres-dsn" {
+			explicit = f
+		}
+	})
+	if explicit != nil {
+		if dsn := explicit.Value.String(); dsn != "" {
+			return dsn, nil
+		}
+		return "", errors.New("--postgres-dsn must not be empty")
+	}
+	if dsn := os.Getenv(postgresDSNEnv); dsn != "" {
+		return dsn, nil
+	}
+
+	host := os.Getenv(postgresEnvPrefix + "HOST")
+	port := os.Getenv(postgresEnvPrefix + "PORT")
+	user := os.Getenv(postgresEnvPrefix + "USER")
+	password := os.Getenv(postgresEnvPrefix + "PASSWORD")
+	database := os.Getenv(postgresEnvPrefix + "DATABASE")
+	sslmode := os.Getenv(postgresEnvPrefix + "SSLMODE")
+	if host == "" && port == "" && user == "" && password == "" && database == "" && sslmode == "" {
+		return "", errors.New("PostgreSQL configuration is required: use --postgres-dsn, " + postgresDSNEnv + ", or RADAR_POSTGRES_HOST, RADAR_POSTGRES_USER and RADAR_POSTGRES_DATABASE")
+	}
+	var missing []string
+	for _, field := range []struct{ name, value string }{{"HOST", host}, {"USER", user}, {"DATABASE", database}} {
+		if field.value == "" {
+			missing = append(missing, postgresEnvPrefix+field.name)
+		}
+	}
+	if len(missing) != 0 {
+		return "", fmt.Errorf("missing PostgreSQL environment variables: %s", strings.Join(missing, ", "))
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	if net.ParseIP(host) == nil && !postgresHostnameRE.MatchString(host) {
+		return "", errors.New("RADAR_POSTGRES_HOST must be a hostname or IP address without a port")
+	}
+	if port == "" {
+		port = "5432"
+	}
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+		return "", errors.New("RADAR_POSTGRES_PORT must be an integer from 1 to 65535")
+	}
+	if sslmode == "" {
+		sslmode = "require"
+	}
+	switch sslmode {
+	case "disable", "allow", "prefer", "require", "verify-ca", "verify-full":
+	default:
+		return "", errors.New("RADAR_POSTGRES_SSLMODE must be disable, allow, prefer, require, verify-ca or verify-full")
+	}
+	u := url.URL{
+		Scheme:   "postgres",
+		User:     url.UserPassword(user, password),
+		Host:     net.JoinHostPort(host, port),
+		Path:     "/" + database,
+		RawPath:  "/" + url.PathEscape(database),
+		RawQuery: url.Values{"sslmode": {sslmode}}.Encode(),
+	}
+	return u.String(), nil
+}
+
+const (
+	aliyunAccessKeyIDEnv     = "RADAR_ALIYUN_ACCESS_KEY_ID"
+	aliyunAccessKeySecretEnv = "RADAR_ALIYUN_ACCESS_KEY_SECRET"
+)
+
+type aliyunCredentials struct {
+	AccessKeyID     string
+	AccessKeySecret string
+}
+
+var aliyunKeyPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,256}$`)
+
+func (c aliyunCredentials) available() bool {
+	return c.AccessKeyID != "" && c.AccessKeySecret != ""
+}
+
+func loadAliyunCredentialsFromEnv() (aliyunCredentials, error) {
+	c := aliyunCredentials{
+		AccessKeyID:     os.Getenv(aliyunAccessKeyIDEnv),
+		AccessKeySecret: os.Getenv(aliyunAccessKeySecretEnv),
+	}
+	if c == (aliyunCredentials{}) {
+		return c, nil
+	}
+	if !aliyunKeyPattern.MatchString(c.AccessKeyID) || !aliyunKeyPattern.MatchString(c.AccessKeySecret) {
+		return aliyunCredentials{}, fmt.Errorf("%s and %s must both contain valid Aliyun AccessKey values", aliyunAccessKeyIDEnv, aliyunAccessKeySecretEnv)
+	}
+	return c, nil
 }
 
 // OIDCConfig is the gateway's OIDC client configuration (--auth-oidc-* flags,
@@ -110,13 +220,14 @@ type FeishuConfig struct {
 // scheme-specific value (e.g. Aliyun AK/SK → Basic base64) before sending,
 // the API never echoes it back, and it can only be overwritten or cleared.
 type ClusterRecord struct {
-	TimelineID       string `json:"-"`
-	Removing         bool   `json:"-"`
-	Name             string `json:"name"`
-	Kubeconfig       string `json:"kubeconfig,omitempty"`
-	Context          string `json:"context,omitempty"`
-	PrometheusURL    string `json:"prometheusUrl,omitempty"`
-	PrometheusHeader string `json:"prometheusHeader,omitempty"`
+	TimelineID            string `json:"-"`
+	Removing              bool   `json:"-"`
+	Name                  string `json:"name"`
+	Kubeconfig            string `json:"kubeconfig,omitempty"`
+	Context               string `json:"context,omitempty"`
+	PrometheusURL         string `json:"prometheusUrl,omitempty"`
+	PrometheusHeader      string `json:"prometheusHeader,omitempty"`
+	PrometheusUseGlobalAK bool   `json:"prometheusUseGlobalAK,omitempty"`
 	// PrometheusSingleCluster / PrometheusClusterLabel are operator trust
 	// assertions about the metrics backend, passed to the child as
 	// --prometheus-single-cluster / --prometheus-cluster-label; they replace
@@ -291,6 +402,58 @@ func validatePrometheus(promURL, header string) error {
 		return fmt.Errorf("prometheus URL must be an absolute http(s) address")
 	}
 	return nil
+}
+
+var (
+	aliyunARMSPrometheusHost = regexp.MustCompile(`^[a-z][a-z0-9-]*\.arms\.aliyuncs\.com$`)
+	aliyunSLSPrometheusHost  = regexp.MustCompile(`^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.log\.aliyuncs\.com$`)
+	aliyunSLSMetricstore     = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+)
+
+func isAliyunPrometheusEndpoint(u *url.URL) bool {
+	host, port, path := u.Hostname(), u.Port(), u.EscapedPath()
+	if aliyunARMSPrometheusHost.MatchString(host) {
+		return (port == "" || port == "443" || port == "9443") && strings.HasPrefix(path, "/api/v1/prometheus/")
+	}
+	if port != "" && port != "443" {
+		return false
+	}
+	match := aliyunSLSPrometheusHost.FindStringSubmatch(host)
+	if match == nil {
+		return false
+	}
+	// SLS 查询根地址中的项目名必须与域名一致；拒绝额外路径和转义分隔符。
+	metricstore, ok := strings.CutPrefix(strings.TrimSuffix(path, "/"), "/prometheus/"+match[1]+"/")
+	return ok && aliyunSLSMetricstore.MatchString(metricstore)
+}
+
+func (c *Config) validatePrometheusConnection(rec ClusterRecord) error {
+	if err := validatePrometheus(rec.PrometheusURL, rec.PrometheusHeader); err != nil || !rec.PrometheusUseGlobalAK {
+		return err
+	}
+	if rec.PrometheusHeader != "" {
+		return errors.New("Choose the global AccessKey or a local Prometheus credential, not both.")
+	}
+	if !c.aliyun.available() {
+		return errors.New("No global Aliyun AccessKey is configured on the gateway.")
+	}
+	u, err := url.Parse(rec.PrometheusURL)
+	if err != nil || u.Scheme != "https" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || !isAliyunPrometheusEndpoint(u) {
+		return errors.New("The global AccessKey requires an official Aliyun Prometheus HTTPS API URL.")
+	}
+	return nil
+}
+
+// 共享密钥仅用于经过约束的查询端点，不写回集群记录或 Helm 配置。
+func (c *Config) prometheusAuthorization(rec ClusterRecord) string {
+	if !rec.PrometheusUseGlobalAK {
+		return rec.PrometheusHeader
+	}
+	if c.validatePrometheusConnection(rec) != nil {
+		return ""
+	}
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(c.aliyun.AccessKeyID+":"+c.aliyun.AccessKeySecret))
 }
 
 // validatePrometheusScope checks the operator trust assertion about the

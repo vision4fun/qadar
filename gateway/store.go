@@ -35,6 +35,7 @@ type clusterRepo interface {
 	// cluster and its members reach its namespaces at their own role.
 	RecordLogin(username string, groups []string, desired map[[2]string]string) (bool, error)
 	IdentityGroups(username string) ([]string, error)
+	DeleteUser(actor, username string) error
 	SetUserDisabled(username string, disabled bool) error
 	ListUsers() ([]KnownUser, error)
 	ListProjects() ([]Project, error)
@@ -89,6 +90,10 @@ type clusterRepo interface {
 	GetACRConfig() (acrConfig, error)
 	SetACRConfig(cfg acrConfig) error
 	DeleteACRConfig() error
+
+	GetACKAgentConfig(ctx context.Context, cluster string) (ackAgentConfig, error)
+	SetACKAgentConfig(ctx context.Context, cluster string, cfg ackAgentConfig) error
+	DeleteACKAgentConfig(ctx context.Context, cluster string) error
 
 	// Per-cluster child launch parameter overrides (store_childparams.go):
 	// the whitelisted catalog in childparams.go decides which keys exist;
@@ -149,6 +154,7 @@ func (s *pgStore) migrate(ctx context.Context) error {
 		// the child's auto-discovery. Added after the fact for existing stores.
 		`ALTER TABLE radar_mc_clusters ADD COLUMN IF NOT EXISTS prometheus_url TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE radar_mc_clusters ADD COLUMN IF NOT EXISTS prometheus_header TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE radar_mc_clusters ADD COLUMN IF NOT EXISTS prometheus_use_global_ak BOOLEAN NOT NULL DEFAULT false`,
 		// Operator trust assertions about the metrics backend (config.go):
 		// mutually exclusive scope overrides passed to the child at spawn.
 		`ALTER TABLE radar_mc_clusters ADD COLUMN IF NOT EXISTS prometheus_single_cluster BOOLEAN NOT NULL DEFAULT FALSE`,
@@ -161,6 +167,7 @@ func (s *pgStore) migrate(ctx context.Context) error {
 		// Default FALSE keeps the gate enforced for existing and new clusters;
 		// only an explicit super-admin opt-in relaxes it. Gateway-side state.
 		`ALTER TABLE radar_mc_clusters ADD COLUMN IF NOT EXISTS ops_psa_exempt BOOLEAN NOT NULL DEFAULT FALSE`,
+		`ALTER TABLE radar_mc_clusters ADD COLUMN IF NOT EXISTS ack_agent_config JSONB`,
 		// Per-cluster child launch parameter overrides (childparams.go).
 		// Only whitelisted keys with non-empty values land here; cluster
 		// removal cascades the rows.
@@ -372,7 +379,7 @@ func (s *pgStore) migrateClusterScopedProjects(ctx context.Context) error {
 }
 
 func (s *pgStore) ListClusters() ([]ClusterRecord, error) {
-	rows, err := s.db.Query(`SELECT name, timeline_id, removing, kubeconfig, context, prometheus_url, prometheus_header, prometheus_single_cluster, prometheus_cluster_label, created_at, production, confirm_policy, ops_psa_exempt FROM radar_mc_clusters ORDER BY created_at, name`)
+	rows, err := s.db.Query(`SELECT name, timeline_id, removing, kubeconfig, context, prometheus_url, prometheus_header, prometheus_single_cluster, prometheus_cluster_label, created_at, production, confirm_policy, ops_psa_exempt, prometheus_use_global_ak FROM radar_mc_clusters ORDER BY created_at, name`)
 	if err != nil {
 		return nil, err
 	}
@@ -380,7 +387,7 @@ func (s *pgStore) ListClusters() ([]ClusterRecord, error) {
 	var out []ClusterRecord
 	for rows.Next() {
 		var rec ClusterRecord
-		if err := rows.Scan(&rec.Name, &rec.TimelineID, &rec.Removing, &rec.Kubeconfig, &rec.Context, &rec.PrometheusURL, &rec.PrometheusHeader, &rec.PrometheusSingleCluster, &rec.PrometheusClusterLabel, &rec.CreatedAt, &rec.Production, &rec.ConfirmPolicy, &rec.OpsPSAExempt); err != nil {
+		if err := rows.Scan(&rec.Name, &rec.TimelineID, &rec.Removing, &rec.Kubeconfig, &rec.Context, &rec.PrometheusURL, &rec.PrometheusHeader, &rec.PrometheusSingleCluster, &rec.PrometheusClusterLabel, &rec.CreatedAt, &rec.Production, &rec.ConfirmPolicy, &rec.OpsPSAExempt, &rec.PrometheusUseGlobalAK); err != nil {
 			return nil, err
 		}
 		out = append(out, rec)
@@ -390,8 +397,8 @@ func (s *pgStore) ListClusters() ([]ClusterRecord, error) {
 
 func (s *pgStore) AddCluster(rec ClusterRecord) error {
 	_, err := s.db.Exec(
-		`INSERT INTO radar_mc_clusters (name, kubeconfig, context, prometheus_url, prometheus_header, prometheus_single_cluster, prometheus_cluster_label, production, confirm_policy, ops_psa_exempt, timeline_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-		rec.Name, rec.Kubeconfig, rec.Context, rec.PrometheusURL, rec.PrometheusHeader, rec.PrometheusSingleCluster, rec.PrometheusClusterLabel, rec.Production, rec.ConfirmPolicy, rec.OpsPSAExempt, rec.TimelineID)
+		`INSERT INTO radar_mc_clusters (name, kubeconfig, context, prometheus_url, prometheus_header, prometheus_single_cluster, prometheus_cluster_label, production, confirm_policy, ops_psa_exempt, timeline_id, prometheus_use_global_ak) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+		rec.Name, rec.Kubeconfig, rec.Context, rec.PrometheusURL, rec.PrometheusHeader, rec.PrometheusSingleCluster, rec.PrometheusClusterLabel, rec.Production, rec.ConfirmPolicy, rec.OpsPSAExempt, rec.TimelineID, rec.PrometheusUseGlobalAK)
 	if err != nil {
 		return err // unique violation surfaces as "duplicate key" — mapped to 409 by the API
 	}
@@ -403,8 +410,8 @@ func (s *pgStore) AddCluster(rec ClusterRecord) error {
 // production write-protection flags). sql.ErrNoRows means unknown cluster.
 func (s *pgStore) UpdateCluster(rec ClusterRecord) error {
 	res, err := s.db.Exec(
-		`UPDATE radar_mc_clusters SET context = $2, prometheus_url = $3, prometheus_header = $4, production = $5, confirm_policy = $6, kubeconfig = $7, prometheus_single_cluster = $8, prometheus_cluster_label = $9, ops_psa_exempt = $10 WHERE name = $1 AND NOT removing`,
-		rec.Name, rec.Context, rec.PrometheusURL, rec.PrometheusHeader, rec.Production, rec.ConfirmPolicy, rec.Kubeconfig, rec.PrometheusSingleCluster, rec.PrometheusClusterLabel, rec.OpsPSAExempt)
+		`UPDATE radar_mc_clusters SET context = $2, prometheus_url = $3, prometheus_header = $4, production = $5, confirm_policy = $6, kubeconfig = $7, prometheus_single_cluster = $8, prometheus_cluster_label = $9, ops_psa_exempt = $10, prometheus_use_global_ak = $11 WHERE name = $1 AND NOT removing`,
+		rec.Name, rec.Context, rec.PrometheusURL, rec.PrometheusHeader, rec.Production, rec.ConfirmPolicy, rec.Kubeconfig, rec.PrometheusSingleCluster, rec.PrometheusClusterLabel, rec.OpsPSAExempt, rec.PrometheusUseGlobalAK)
 	if err != nil {
 		return err
 	}
@@ -485,7 +492,14 @@ func (s *pgStore) RemoveAdmin(username string) error {
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.Query(`SELECT username FROM radar_mc_admins FOR UPDATE`)
+	if err := removeAdminTx(tx, username); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func removeAdminTx(tx *sql.Tx, username string) error {
+	rows, err := tx.Query(`SELECT username FROM radar_mc_admins ORDER BY username FOR UPDATE`)
 	if err != nil {
 		return err
 	}
@@ -515,10 +529,8 @@ func (s *pgStore) RemoveAdmin(username string) error {
 	if len(names) == 1 {
 		return errLastAdmin
 	}
-	if _, err := tx.Exec(`DELETE FROM radar_mc_admins WHERE username = $1`, username); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err = tx.Exec(`DELETE FROM radar_mc_admins WHERE username = $1`, username)
+	return err
 }
 
 // loadOrCreateSecret returns the persisted gateway session secret, generating

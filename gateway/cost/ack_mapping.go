@@ -581,9 +581,19 @@ type ackTrendRangeSettings struct {
 	step        string
 }
 
-// ackTrendConfig mirrors the child's Kubecost trend ranges: query a little
-// beyond the display range so partial buckets at the edges can be trimmed.
-func ackTrendConfig(value string) (string, ackTrendRangeSettings) {
+// ackTrendConfig 为不同成本趋势保留各自的查询粒度和展示范围。
+func ackTrendConfig(value string, surface costSurface) (string, ackTrendRangeSettings) {
+	if surface == costSurfaceTrend {
+		// ACK 串行计算每个桶；小时档只请求两个桶，周档按天聚合。
+		switch value {
+		case "24h":
+			return value, ackTrendRangeSettings{duration: 24 * time.Hour, queryWindow: "24h", step: "12h"}
+		case "7d":
+			return value, ackTrendRangeSettings{duration: 7 * 24 * time.Hour, queryWindow: "7d", step: "24h"}
+		default:
+			return "6h", ackTrendRangeSettings{duration: 6 * time.Hour, queryWindow: "6h", step: "3h"}
+		}
+	}
 	switch value {
 	case "6h":
 		return value, ackTrendRangeSettings{duration: 6 * time.Hour, queryWindow: "12h", step: "1h"}
@@ -594,29 +604,27 @@ func ackTrendConfig(value string) (string, ackTrendRangeSettings) {
 	}
 }
 
+type ackOverviewTrend struct {
+	opencost.CostTrendResponse
+	Step         string          `json:"step"`
+	BucketStarts map[int64]int64 `json:"bucketStarts,omitempty"`
+}
+
 // ackMapTrend maps an aggregate=namespace stepped answer into per-namespace
 // hourly-rate series, top-8 + "other", with the child's window/through
 // conventions (bucket timestamp = max row end; point = window cost ÷ hours).
-func ackMapTrend(resp *ackCostResponse, rangeLabel string, allowed map[string]bool) *opencost.CostTrendResponse {
-	_, settings := ackTrendConfig(rangeLabel)
-	out := &opencost.CostTrendResponse{
-		Currency: ackCurrency, Source: ackSourceLabel, Range: rangeLabel,
-		WindowStart: time.Now().UTC().Add(-settings.duration).Unix(),
-		WindowEnd:   time.Now().UTC().Unix(),
+func ackMapTrend(resp *ackCostResponse, rangeLabel string, settings ackTrendRangeSettings, allowed map[string]bool) *ackOverviewTrend {
+	out := &ackOverviewTrend{
+		CostTrendResponse: opencost.CostTrendResponse{Currency: ackCurrency, Source: ackSourceLabel, Range: rangeLabel},
+		Step:              settings.step,
+		BucketStarts:      map[int64]int64{},
 	}
 	pointsByNamespace := map[string]map[int64]float64{}
-	timestamps := map[int64]struct{}{}
 	for _, bucket := range resp.Data {
 		bucketCosts := map[string]float64{}
-		var bucketTimestamp int64
+		var bucketStart, bucketTimestamp int64
 		for key, row := range bucket {
-			if row == nil {
-				continue
-			}
-			if end, err := ackParseTime(row.End); err == nil && end.Unix() > bucketTimestamp {
-				bucketTimestamp = end.Unix()
-			}
-			if ackIdleRow(key, row) || ackUnallocatedRow(key, row) {
+			if row == nil || ackIdleRow(key, row) || ackUnallocatedRow(key, row) {
 				continue
 			}
 			namespace := row.Properties.Namespace
@@ -629,21 +637,28 @@ func ackMapTrend(resp *ackCostResponse, rangeLabel string, allowed map[string]bo
 			if allowed != nil && !allowed[namespace] {
 				continue
 			}
-			hours, err := ackRowHours(row.Start, row.End)
-			if err != nil {
+			start, startErr := ackParseTime(row.Start)
+			end, endErr := ackParseTime(row.End)
+			if startErr != nil || endErr != nil || end.Unix() <= start.Unix() {
 				continue
 			}
-			bucketCosts[namespace] += row.Cost / hours
+			if bucketStart == 0 || start.Unix() < bucketStart {
+				bucketStart = start.Unix()
+			}
+			if end.Unix() > bucketTimestamp {
+				bucketTimestamp = end.Unix()
+			}
+			bucketCosts[namespace] += row.Cost / end.Sub(start).Hours()
 		}
-		if bucketTimestamp == 0 {
+		if len(bucketCosts) == 0 {
 			continue
 		}
+		out.BucketStarts[bucketTimestamp] = bucketStart
 		for namespace, value := range bucketCosts {
 			if pointsByNamespace[namespace] == nil {
 				pointsByNamespace[namespace] = map[int64]float64{}
 			}
 			pointsByNamespace[namespace][bucketTimestamp] = ackRoundTo(value, 4)
-			timestamps[bucketTimestamp] = struct{}{}
 		}
 	}
 	if len(pointsByNamespace) == 0 {
@@ -651,7 +666,7 @@ func ackMapTrend(resp *ackCostResponse, rangeLabel string, allowed map[string]bo
 		return out
 	}
 	var latest int64
-	for timestamp := range timestamps {
+	for timestamp := range out.BucketStarts {
 		if timestamp > latest {
 			latest = timestamp
 		}
@@ -661,18 +676,14 @@ func ackMapTrend(resp *ackCostResponse, rangeLabel string, allowed map[string]bo
 	out.DataThrough = time.Unix(latest, 0).UTC().Format(time.RFC3339)
 	for namespace, values := range pointsByNamespace {
 		for timestamp := range values {
-			if timestamp < out.WindowStart {
+			if timestamp <= out.WindowStart {
 				delete(values, timestamp)
-				delete(timestamps, timestamp)
+				delete(out.BucketStarts, timestamp)
 			}
 		}
 		if len(values) == 0 {
 			delete(pointsByNamespace, namespace)
 		}
-	}
-	if len(timestamps) < 2 {
-		out.Reason = opencost.ReasonInsufficientHistory
-		return out
 	}
 	type rankedSeries struct {
 		namespace string

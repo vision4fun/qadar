@@ -528,7 +528,25 @@ func TestTimelinePostgresLifecycle(t *testing.T) {
 	stop()
 }
 
+func TestChildEnvDoesNotInheritAliyunCredentials(t *testing.T) {
+	t.Setenv(aliyunAccessKeyIDEnv, "fixture-id")
+	t.Setenv(aliyunAccessKeySecretEnv, "fixture-secret")
+	t.Setenv("RADAR_MC_PROMETHEUS_AUTH", "Bearer inherited")
+	sup := newSupervisor(testConfig(t), newMemRepo())
+	c := &child{name: "alpha", dir: t.TempDir()}
+	for _, key := range []string{aliyunAccessKeyIDEnv, aliyunAccessKeySecretEnv, "RADAR_MC_PROMETHEUS_AUTH"} {
+		if _, ok := envValue(sup.childEnv(c), key); ok {
+			t.Errorf("unconfigured child inherited %s", key)
+		}
+	}
+}
+
 func TestChildEnvCarriesDSNAndPrometheusHeader(t *testing.T) {
+	t.Setenv(postgresDSNEnv, "postgres://inherited.example/radar")
+	for _, key := range []string{"HOST", "PORT", "USER", "PASSWORD", "DATABASE", "SSLMODE"} {
+		t.Setenv(postgresEnvPrefix+key, "fixture")
+	}
+	t.Setenv("RADAR_MC_PROMETHEUS_AUTH", "Bearer inherited")
 	cfg := testConfig(t)
 	cfg.PostgresDSN = "postgres://example/radar?search_path=public"
 	sup := newSupervisor(cfg, newMemRepo())
@@ -540,8 +558,21 @@ func TestChildEnvCarriesDSNAndPrometheusHeader(t *testing.T) {
 
 	env := sup.childEnv(c)
 	const want = "postgres://example/radar?search_path=radar_tl_0123456789abcdef0123456789abcdef"
-	if v, ok := envValue(env, "RADAR_TIMELINE_POSTGRES_DSN"); !ok || v != want {
-		t.Fatalf("RADAR_TIMELINE_POSTGRES_DSN = %q (present=%v), want %q", v, ok, want)
+	var dsnCount int
+	for _, entry := range env {
+		key, value, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, postgresEnvPrefix) {
+			t.Errorf("child inherited gateway PostgreSQL variable %s", key)
+		}
+		if key == postgresDSNEnv {
+			dsnCount++
+			if value != want {
+				t.Error("child received a DSN other than its schema-specific DSN")
+			}
+		}
+	}
+	if dsnCount != 1 {
+		t.Fatalf("child got %d Timeline DSNs, want one", dsnCount)
 	}
 	if v, ok := envValue(env, "RADAR_MC_PROMETHEUS_AUTH"); !ok || v != "Bearer secret" {
 		t.Fatalf("RADAR_MC_PROMETHEUS_AUTH = %q (present=%v), want the header", v, ok)

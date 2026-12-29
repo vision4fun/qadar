@@ -215,6 +215,29 @@ func TestACKMapWorkloads(t *testing.T) {
 	}
 }
 
+func TestACKTrendConfig(t *testing.T) {
+	for _, c := range []struct {
+		name, input, label, window, step string
+		surface                          costSurface
+		duration                         time.Duration
+	}{
+		{"overview default", "", "6h", "6h", "3h", costSurfaceTrend, 6 * time.Hour},
+		{"overview short", "6h", "6h", "6h", "3h", costSurfaceTrend, 6 * time.Hour},
+		{"overview day", "24h", "24h", "24h", "12h", costSurfaceTrend, 24 * time.Hour},
+		{"overview week", "7d", "7d", "7d", "24h", costSurfaceTrend, 7 * 24 * time.Hour},
+		{"workload short", "6h", "6h", "12h", "1h", costSurfaceWorkloadTrend, 6 * time.Hour},
+		{"workload day", "24h", "24h", "30h", "1h", costSurfaceWorkloadTrend, 24 * time.Hour},
+		{"workload week", "7d", "7d", "8d", "24h", costSurfaceWorkloadTrend, 7 * 24 * time.Hour},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			label, settings := ackTrendConfig(c.input, c.surface)
+			if label != c.label || settings != (ackTrendRangeSettings{duration: c.duration, queryWindow: c.window, step: c.step}) {
+				t.Fatalf("range = %q, settings = %+v", label, settings)
+			}
+		})
+	}
+}
+
 func TestACKMapTrend(t *testing.T) {
 	// Ten namespaces across two hourly buckets; equal costs rank by name, so
 	// the top-8 cap keeps a..h and folds i+j into "other".
@@ -233,7 +256,8 @@ func TestACKMapTrend(t *testing.T) {
 		bucket("2026-12-23T09:00:00Z", "2026-12-23T10:00:00Z"),
 		bucket("2026-12-23T10:00:00Z", "2026-12-23T11:00:00Z"),
 	}}
-	out := ackMapTrend(resp, "24h", nil)
+	label, settings := ackTrendConfig("24h", costSurfaceTrend)
+	out := ackMapTrend(resp, label, settings, nil)
 	if !out.Available || out.NamespaceCount != 10 || len(out.Series) != 9 {
 		t.Fatalf("trend = available:%v count:%d series:%d", out.Available, out.NamespaceCount, len(out.Series))
 	}
@@ -249,17 +273,17 @@ func TestACKMapTrend(t *testing.T) {
 	if out.WindowEnd != end.Unix() || out.WindowStart != end.Add(-24*time.Hour).Unix() {
 		t.Fatalf("window = %d..%d", out.WindowStart, out.WindowEnd)
 	}
-	// One bucket only: not enough history to draw a trend.
-	single := ackMapTrend(&ackCostResponse{Data: resp.Data[1:]}, "24h", nil)
-	if single.Available || single.Reason != opencost.ReasonInsufficientHistory {
+	// 单桶仍可画出真实区间，其余时段不补值。
+	single := ackMapTrend(&ackCostResponse{Data: resp.Data[1:]}, label, settings, nil)
+	if !single.Available || len(single.BucketStarts) != 1 || single.BucketStarts[end.Unix()] != end.Add(-time.Hour).Unix() {
 		t.Fatalf("single bucket = %+v", single)
 	}
-	empty := ackMapTrend(&ackCostResponse{}, "24h", nil)
+	empty := ackMapTrend(&ackCostResponse{}, label, settings, nil)
 	if empty.Available || empty.Reason != opencost.ReasonNoMetrics {
 		t.Fatalf("empty = %+v", empty)
 	}
 	// Scoped: only granted namespaces survive.
-	scoped := ackMapTrend(resp, "24h", map[string]bool{"a": true})
+	scoped := ackMapTrend(resp, label, settings, map[string]bool{"a": true})
 	if !scoped.Available || scoped.NamespaceCount != 1 || len(scoped.Series) != 1 || scoped.Series[0].Namespace != "a" {
 		t.Fatalf("scoped = %+v", scoped)
 	}

@@ -64,7 +64,7 @@ function unitSummary(unit: HybridUnit): string {
 }
 
 export function HybridScheduleAction({ data, namespace, name, onOpenResource }: {
-  /** The live workload object; the button hides for kinds without a pod template. */
+  /** DaemonSet 按节点布置 Pod，不参与弹性副本的混合算力调度。 */
   data: any
   namespace: string
   name: string
@@ -73,7 +73,7 @@ export function HybridScheduleAction({ data, namespace, name, onOpenResource }: 
   const [open, setOpen] = useState(false)
   // workloadRef Rollout 解析到被引用 Deployment，其余负载直接用自身。
   const { target, viaRollout } = useWorkloadTarget(data, namespace)
-  const eligible = Boolean(podTemplate(target)) && !data?.metadata?.deletionTimestamp && !target?.metadata?.deletionTimestamp
+  const eligible = target?.kind !== 'DaemonSet' && Boolean(podTemplate(target)) && !data?.metadata?.deletionTimestamp && !target?.metadata?.deletionTimestamp
   const { data: apiResources } = useAPIResources()
   const policyServed = (apiResources ?? []).some((r: any) => r.group === RESOURCE_POLICY_GROUP && r.name === 'resourcepolicies')
   if (!eligible) return null
@@ -92,6 +92,7 @@ export function HybridScheduleAction({ data, namespace, name, onOpenResource }: 
         namespace={namespace}
         workloadName={target?.metadata?.name ?? name}
         podLabels={workloadPodLabels(target)}
+        stateful={target?.kind === 'StatefulSet'}
         viaRollout={viaRollout}
         onClose={() => setOpen(false)}
         onOpenResource={(resource) => { setOpen(false); onOpenResource?.(resource) }}
@@ -124,10 +125,11 @@ function ResourcePolicyMissingDialog({ namespace, workloadName, onClose }: { nam
   </ActionConfirmDialog>
 }
 
-function HybridScheduleDialog({ namespace, workloadName, podLabels, viaRollout, onClose, onOpenResource }: {
+function HybridScheduleDialog({ namespace, workloadName, podLabels, stateful, viaRollout, onClose, onOpenResource }: {
   namespace: string
   workloadName: string
   podLabels: Record<string, string>
+  stateful: boolean
   viaRollout: boolean
   onClose: () => void
   onOpenResource: (resource: SelectedResource) => void
@@ -209,7 +211,9 @@ function HybridScheduleDialog({ namespace, workloadName, podLabels, viaRollout, 
     confirmLabel="Review manifest"
     incompleteReason={issue}
     notes={[
-      'Scale-up fills units in order and scale-down removes Pods in reverse order on a best-effort basis.',
+      stateful
+        ? 'StatefulSet scales down by Pod ordinal, not by resource unit. Verify storage can attach on the selected nodes.'
+        : 'Scale-up fills units in order and scale-down removes Pods in reverse order on a best-effort basis.',
       'This policy conflicts with the pod-deletion-cost annotation.',
       'Existing Pods are not moved back when cheaper capacity returns.',
       ...(lastUnitMax ? ['The last unit has a max, so Pods beyond it stay Pending.'] : []),
@@ -318,7 +322,9 @@ function HybridScheduleDialog({ namespace, workloadName, podLabels, viaRollout, 
             </li>
           ))}
         </ol>
-        <p className="text-xs text-theme-text-tertiary">Scale-down removes Pods in reverse order.</p>
+        <p className="text-xs text-theme-text-tertiary">
+          {stateful ? 'StatefulSet scales down by Pod ordinal, not by resource unit.' : 'Scale-down removes Pods in reverse order.'}
+        </p>
         <p className="text-xs text-theme-text-tertiary">
           ResourcePolicy to write: <code className="ml-1 rounded border border-theme-border bg-theme-elevated px-1.5 py-0.5 text-theme-text-secondary">{form.name.trim() || 'new policy'}</code>
         </p>

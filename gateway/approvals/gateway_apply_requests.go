@@ -529,7 +529,7 @@ func (g *gateway) handleReviewApplyRequest(w http.ResponseWriter, r *http.Reques
 	if approve {
 		status, detail := g.executeClaimedApply(req, target, c, cluster, requester, reviewer)
 		if err := g.sup.repo.FinishApplyRequest(id, status, detail); err != nil {
-			log.Printf("[multicluster] approval %d: recording outcome failed: %v", id, err)
+			log.Printf("[multicluster] approval %d: recording outcome failed: %v user=%q", id, err, reviewer.Username)
 			http.Error(w, "execution result not recorded; check the resource before submitting again", http.StatusServiceUnavailable)
 			return
 		}

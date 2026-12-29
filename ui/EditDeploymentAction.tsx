@@ -1,5 +1,5 @@
 // 工作负载动作栏的 "Edit" 入口（Set Ingress 左侧，网关补丁注入）。
-// 目标为 apps/v1 Deployment / StatefulSet；workloadRef 形态的 Rollout 解析到
+// 目标为 apps/v1 Deployment / StatefulSet / DaemonSet；workloadRef 形态的 Rollout 解析到
 // 被引用的 Deployment 上编辑（Rollout 本体不改写）；内联模板 Rollout（原地
 // 转换产物）直接编辑自身，canary 策略等 Rollout 专属配置原样保留。
 // 与新建 Deployment 共用同一引导式表单（DeploymentFormBody）：从实时对象反向
@@ -17,13 +17,13 @@ import { useConnection } from '@radar-web/context/ConnectionContext'
 import type { ResourceRef } from '@radar-web/types'
 import { CreateResourceDialog } from '@radar-web/components/shared/CreateResourceDialog'
 import {
-  deploymentKept, editIssue, formFromDeployment, mergeDeployment, type DeploymentForm,
+  deploymentKept, editIssue, formFromDeployment, mergeDeployment, type DeploymentForm, type FormWorkloadKind,
 } from './deploymentForm'
 import { DeploymentFormBody } from './DeploymentFormBody'
 import { CHECKING_REPLICA_SCALERS, useReplicaScaling, useWorkloadTarget } from './workloadTarget'
 
 export function EditDeploymentAction({ data, namespace, name, scalers }: {
-  /** The live workload object; the button renders for apps/v1 Deployments/StatefulSets, workloadRef Rollouts and inline Rollouts. */
+  /** apps/v1 工作负载、workloadRef Rollout 和内联 Rollout 的实时对象。 */
   data: any
   namespace: string
   name: string
@@ -32,7 +32,7 @@ export function EditDeploymentAction({ data, namespace, name, scalers }: {
   const [open, setOpen] = useState(false)
   const { target, viaRollout } = useWorkloadTarget(data, namespace)
   const kind = target?.kind
-  const eligible = (((kind === 'Deployment' || kind === 'StatefulSet') && target?.apiVersion === 'apps/v1')
+  const eligible = (((kind === 'Deployment' || kind === 'StatefulSet' || kind === 'DaemonSet') && target?.apiVersion === 'apps/v1')
     || (kind === 'Rollout' && target?.apiVersion === 'argoproj.io/v1alpha1'))
     && !data?.metadata?.deletionTimestamp && !target?.metadata?.deletionTimestamp
   if (!eligible) return null
@@ -52,7 +52,7 @@ export function EditDeploymentAction({ data, namespace, name, scalers }: {
 
 function EditDeploymentDialog({ data, kind, viaRollout, namespace, name, scalers, onClose }: {
   data: any
-  kind: 'Deployment' | 'StatefulSet' | 'Rollout'
+  kind: FormWorkloadKind
   viaRollout: boolean
   namespace: string
   name: string
@@ -73,8 +73,9 @@ function EditDeploymentDialog({ data, kind, viaRollout, namespace, name, scalers
   const [replace, setReplace] = useState(false)
   const contextChanged = context !== connection.context
   const kept = deploymentKept(base)
-  const replicaScaling = useReplicaScaling(data, namespace, scalers)
-  const replicasManaged = Boolean(replicaScaling.scalers)
+  const hasReplicas = kind !== 'DaemonSet'
+  const replicaScaling = useReplicaScaling(data, namespace, hasReplicas ? scalers : undefined, hasReplicas)
+  const replicasManaged = hasReplicas && Boolean(replicaScaling.scalers)
   const currentReplicas = String(data.spec?.replicas ?? 1)
   const issue = replicaScaling.checking ? CHECKING_REPLICA_SCALERS : editIssue(base, replicasManaged ? { ...form, replicas: currentReplicas } : form)
   const buildManifest = (from: DeploymentForm) => yaml.stringify(mergeDeployment(base, from, {
@@ -149,7 +150,7 @@ function EditDeploymentDialog({ data, kind, viaRollout, namespace, name, scalers
     }
   }
   // 校验回调由网关构建时注入的 CreateResourceDialog 适配层消费。
-  const manifestGuards = { validateManifest, validatePreview }
+  const manifestGuards = hasReplicas ? { validateManifest, validatePreview } : {}
   const set = (patch: Partial<DeploymentForm>) => setForm({ ...form, ...patch })
 
   if (contextChanged) return <ActionConfirmDialog open onClose={onClose} onConfirm={() => {}} title={`Update ${kind}`} subject={{ kind, namespace, name }} context={context || undefined} effect="The Kubernetes context changed." confirmLabel="Review manifest" disabledReason="Close this dialog and start again in the current context." />

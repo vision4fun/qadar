@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // 补丁锚点漂移守卫：对真实上游源码按声明顺序复刻 vite-plugin-gateway 的
 // 应用规则（每条锚点命中数必须恰为 1），不跑完整构建即可发现上游漂移。
 // 用法: cd radar/web && npx vitest run --config ../../ui/vitest.config.gateway.ts
@@ -7,10 +8,12 @@ import { fileURLToPath } from 'node:url'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CapacityOverviewResponse } from '@skyhook-io/k8s-ui'
 import type { DashboardResponse } from '@radar-web/api/client'
+import { CostTrendChart } from '@radar-web/components/cost/CostTrendChart'
 import { HomeTop } from '@radar-web/components/home/HomeTop'
 import { TrafficWizard } from '@radar-web/components/traffic/TrafficWizard'
 import { coverageIsLowerBound } from '../radar/web/src/components/capacity/format'
-import { createElement } from 'react'
+import { act, createElement, type ComponentType } from 'react'
+import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { NodeRenderer } from '../radar/packages/k8s-ui/src/components/resources/renderers/NodeRenderer'
 import type { NodeAllocatedResources } from '../radar/packages/k8s-ui/src/types/core'
@@ -94,9 +97,11 @@ const home = vi.hoisted(() => ({
   adminMe: vi.fn(),
   capabilities: vi.fn(),
 }))
+const costTrend = vi.hoisted(() => vi.fn())
 vi.mock('@radar-web/api/client', async importOriginal => ({
   ...await importOriginal<typeof import('@radar-web/api/client')>(),
   useCapacityOverview: home.overview,
+  useOpenCostTrend: costTrend,
 }))
 vi.mock('@radar-web/contexts/CapabilitiesContext', async importOriginal => ({
   ...await importOriginal<typeof import('@radar-web/contexts/CapabilitiesContext')>(),
@@ -104,6 +109,83 @@ vi.mock('@radar-web/contexts/CapabilitiesContext', async importOriginal => ({
 }))
 vi.mock('@radar-web/components/workspace/useWorkspaceNavigate', () => ({ useWorkspaceNavigate: () => vi.fn() }))
 vi.mock('./GatewayClustersSettings', () => ({ useGatewayAdminMe: home.adminMe }))
+
+const PatchedTrend = CostTrendChart as ComponentType<{ ackOverview?: boolean }>
+const ackTrend = (range: '6h' | '24h', hours: number) => {
+  const step = hours * 3600
+  const start = 86400
+  return {
+    available: true, source: 'ack', currency: 'CNY', range, step: `${hours}h`,
+    windowStart: start, windowEnd: start + 2 * step,
+    bucketStarts: { [start + step]: start, [start + 2 * step]: start + step },
+    series: [{ namespace: 'shop', dataPoints: [{ timestamp: start + step, value: 2 }, { timestamp: start + 2 * step, value: 3 }] }],
+  }
+}
+
+it('ACK 默认 6 小时；切换期间不显示上一档，查询失败后仍能切回', async () => {
+  const sixHours = ackTrend('6h', 3)
+  const day = ackTrend('24h', 12)
+  const refetch = vi.fn()
+  let dayReady = false
+  costTrend.mockImplementation((range: string) => {
+    if (range === '6h') return { data: sixHours }
+    if (range === '24h') return dayReady ? { data: day } : { data: sixHours, isPlaceholderData: true, isFetching: true }
+    return { data: { available: false, source: 'ack', reason: 'query_error', range: '7d' }, refetch }
+  })
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const container = document.createElement('div')
+  const root = createRoot(container)
+  const renderTrend = () => act(async () => root.render(createElement(PatchedTrend, { ackOverview: true })))
+  const button = (label: string) => Array.from(container.querySelectorAll('button')).find(b => b.textContent === label)!
+  const click = (label: string) => act(async () => button(label).click())
+  try {
+    await renderTrend()
+    expect(costTrend).toHaveBeenLastCalledWith('6h')
+    expect(button('6h').getAttribute('aria-pressed')).toBe('true')
+    expect(container.textContent).toContain('ACK namespace cost (CNY/hr) · 3h buckets')
+
+    await click('24h')
+    expect(costTrend).toHaveBeenLastCalledWith('24h')
+    expect(button('24h').getAttribute('aria-pressed')).toBe('true')
+    expect(container.querySelector('[role="status"]')?.textContent).toBe('Loading cost trend…')
+    expect(container.textContent).not.toContain('3h buckets')
+    expect(container.querySelector('path[fill="#3b82f633"]')).toBeNull()
+
+    dayReady = true
+    await renderTrend()
+    expect(container.textContent).toContain('ACK namespace cost (CNY/hr) · 12h buckets')
+    expect(container.querySelector('path[fill="#3b82f633"]')?.getAttribute('d')).toMatch(/^M55,[^ ]+ L520,[^ ]+ .*Z M520,[^ ]+ L985,/)
+    expect(container.textContent).not.toContain('Historical OpenCost')
+
+    await click('7d')
+    expect(costTrend).toHaveBeenLastCalledWith('7d')
+    expect(button('7d').getAttribute('aria-pressed')).toBe('true')
+    expect(container.textContent).toContain('Could not load the cost trend for this range.')
+    await click('Try again')
+    expect(refetch).toHaveBeenCalledOnce()
+    await click('6h')
+    expect(container.textContent).toContain('3h buckets')
+  } finally {
+    await act(async () => root.unmount())
+    vi.unstubAllGlobals()
+  }
+})
+
+it('仅绘制 ACK 实际返回的桶，不填补缺失的时段', () => {
+  const day = ackTrend('24h', 12)
+  day.series[0].dataPoints.shift()
+  delete day.bucketStarts[day.windowStart + 12 * 3600]
+  costTrend.mockReturnValue({ data: day })
+  const html = renderToStaticMarkup(createElement(CostTrendChart))
+  expect(html).toMatch(/d="M520,[^ ]+ L985,[^"]+" fill="#3b82f633"/)
+  expect(html).not.toMatch(/d="M55,[^"]+" fill="#3b82f633"/)
+})
+
+it('非 ACK 成本趋势保留 24 小时默认值和原有空态', () => {
+  costTrend.mockReturnValue({ data: { available: false, source: 'prometheus', reason: 'no_metrics', range: '24h' } })
+  expect(renderToStaticMarkup(createElement(CostTrendChart))).toBe('')
+  expect(costTrend).toHaveBeenLastCalledWith('24h')
+})
 
 describe('普通用户首页的已分配节点容量', () => {
   const dashboard: DashboardResponse = {

@@ -19,6 +19,402 @@ export interface SourcePatch {
 }
 
 export const gatewayPatches: SourcePatch[] = [
+  // ── ACK Agent：保留原调查入口和视图，每轮发送前确认 ──
+  {
+    file: 'web/src/api/diagnose.ts',
+    find: `  hosted?: boolean;`,
+    replace: `  hosted?: boolean;
+  ackClusterInstance?: string;`,
+  },
+  {
+    file: 'web/src/api/diagnose.ts',
+    find: `    // The backend validates this issue against the investigated resource.`,
+    replace: `    ackConfirmed?: boolean;
+    ackIssueReason?: string;
+    ackClusterInstance?: string;
+    // The backend validates this issue against the investigated resource.`,
+  },
+  {
+    file: 'web/src/api/diagnose.ts',
+    find: `    explainAssessment?: number;
+  },
+): Promise<void> {`,
+    replace: `    explainAssessment?: number;
+    ackConfirmed?: boolean;
+  },
+): Promise<void> {`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseContext.tsx',
+    find: `export interface Target {
+  kind: string;`,
+    replace: `import { ACK_INVESTIGATION_AGENT, ACK_AGENT_SETTINGS_CHANGED } from '@gw/AckInvestigationDisclosure';
+
+export interface Target {
+  ackIssueReason?: string;
+  ackClusterInstance?: string;
+  kind: string;`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseContext.tsx',
+    find: `    void recheckAgents();
+  }, [recheckAgents]);`,
+    replace: `    void recheckAgents();
+    const onSettingsChange = () => void recheckAgents();
+    window.addEventListener(ACK_AGENT_SETTINGS_CHANGED, onSettingsChange);
+    return () => window.removeEventListener(ACK_AGENT_SETTINGS_CHANGED, onSettingsChange);
+  }, [recheckAgents]);`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseContext.tsx',
+    find: `const AGENT_LABELS: Record<string, string> = {
+  claude:`,
+    replace: `const AGENT_LABELS: Record<string, string> = {
+  [ACK_INVESTIGATION_AGENT]: "ACK Agent",
+  claude:`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseContext.tsx',
+    find: `  const hosted = !!selectedAgentInfo?.hosted;`,
+    replace: `  const hosted = !!selectedAgentInfo?.hosted;
+  const ackInvestigation = selectedAgent === ACK_INVESTIGATION_AGENT;
+  const ackClusterInstance = selectedAgentInfo?.ackClusterInstance;`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseContext.tsx',
+    find: `  const startRunRef = useRef<(t: Target) => void>(() => {});
+  startRunRef.current = (t: Target) => {`,
+    replace: `  const startRunRef = useRef<(t: Target, ackConfirmed?: boolean) => void>(() => {});
+  startRunRef.current = (t: Target, ackConfirmed) => {`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseContext.tsx',
+    find: `        kind: knownKindForPluralWithGroup(t.kind, t.group) ?? t.kind,
+        group: t.group,`,
+    replace: `        kind: ackInvestigation ? t.kind : (knownKindForPluralWithGroup(t.kind, t.group) ?? t.kind),
+        ...(ackInvestigation && { ackConfirmed, ackIssueReason: t.ackIssueReason, ackClusterInstance: t.ackClusterInstance }),
+        group: t.group,`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseContext.tsx',
+    find: `        model: model || undefined,
+        effort: effort || undefined,`,
+    replace: `        model: ackInvestigation ? undefined : (model || undefined),
+        effort: ackInvestigation ? undefined : (effort || undefined),`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseContext.tsx',
+    find: `      if (!consentedRef.current[consentSurface]) {
+        setPendingTarget(t);`,
+    replace: `      if (ackInvestigation || !consentedRef.current[consentSurface]) {
+        if (ackInvestigation) setActiveRunId(null);
+        setPendingTarget(ackInvestigation ? { ...t, ackClusterInstance } : t);`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseContext.tsx',
+    find: `    [consentSurface, hosted, giveQuestionBack],`,
+    replace: `    [consentSurface, hosted, giveQuestionBack, ackInvestigation, ackClusterInstance],`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseContext.tsx',
+    find: `    if (consentBusyRef.current) return;
+    if (!consentSurface) {`,
+    replace: `    if (consentBusyRef.current) return;
+    if (ackInvestigation) {
+      if (!pendingTarget || (pendingTarget.context && currentContextRef.current &&
+          pendingTarget.context !== currentContextRef.current)) return;
+      setConsentError(null);
+      setPendingTarget(null);
+      writeFocusedRunID(null, false);
+      startRunRef.current(pendingTarget, true);
+      return;
+    }
+    if (!consentSurface) {`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseContext.tsx',
+    find: `  }, [consentSurface, pendingTarget]);`,
+    replace: `  }, [consentSurface, pendingTarget, ackInvestigation, writeFocusedRunID]);`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseSurface.tsx',
+    find: `import type { ConsentSubject } from "./AgentControls";`,
+    replace: `import type { ConsentSubject } from "./AgentControls";
+import { ACK_INVESTIGATION_AGENT, ackInvestigationConsent } from '@gw/AckInvestigationDisclosure';`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseSurface.tsx',
+    find: `  const exampleOpen = isExampleInvestigation(d.activeRunId);`,
+    replace: `  const ackInvestigation = d.selectedAgent === ACK_INVESTIGATION_AGENT;
+  const pending = d.pendingTarget;
+  const pendingSubject = ackInvestigation && pending ? {
+    title: [pending.kind, pending.namespace ? pending.namespace + '/' + pending.name : pending.name,
+      pending.group ? '(' + pending.group + ')' : '(core API)'].join(' '),
+    detail: pending.ackIssueReason,
+  } : consentSubject(pending);
+  const exampleOpen = isExampleInvestigation(d.activeRunId);`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseSurface.tsx',
+    find: `  const openExample = exampleInvestigationOffered({`,
+    replace: `  const openExample = !ackInvestigation && exampleInvestigationOffered({`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseSurface.tsx',
+    find: `          copy={consentCopy}
+          subject={consentSubject(d.pendingTarget)}
+          onOpenSettings={openSettings ?? undefined}`,
+    replace: `          copy={ackInvestigation ? ackInvestigationConsent : consentCopy}
+          subject={pendingSubject}
+          onOpenSettings={openSettings ?? undefined}`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseSurface.tsx',
+    find: `        copy={consentCopy}
+        subject={consentSubject(d.pendingTarget)}
+        onOpenSettings={openSettings ?? undefined}`,
+    replace: `        copy={ackInvestigation ? ackInvestigationConsent : consentCopy}
+        subject={pendingSubject}
+        onOpenSettings={openSettings ?? undefined}`,
+  },
+  {
+    file: 'web/src/components/diagnose/LocalDiagnoseAction.tsx',
+    find: `import { recordUsageEvent } from "../../api/usage-data";`,
+    replace: `import { recordUsageEvent } from "../../api/usage-data";
+import { ACK_INVESTIGATION_AGENT, ackIssueReason } from '@gw/AckInvestigationDisclosure';`,
+  },
+  {
+    file: 'web/src/components/diagnose/LocalDiagnoseAction.tsx',
+    find: `      : d.hosted
+        ? problem`,
+    replace: `      : d.selectedAgent === ACK_INVESTIGATION_AGENT
+        ? "Review resource information before sending to ACK Agent"
+        : d.hosted
+        ? problem`,
+  },
+  {
+    file: 'web/src/components/diagnose/LocalDiagnoseAction.tsx',
+    find: `  issueId,
+  kind,
+  group,
+  namespace,
+  name,
+  size = "default",
+}: {
+  issueId?: string;`,
+    replace: `  issueId,
+  issueReason,
+  kind,
+  group,
+  namespace,
+  name,
+  size = "default",
+}: {
+  issueId?: string;
+  issueReason?: string;`,
+  },
+  {
+    file: 'web/src/components/diagnose/LocalDiagnoseAction.tsx',
+    find: `      d.openInvestigation({ kind, group: group ?? "", namespace, name, issueId });`,
+    replace: `      d.openInvestigation({ kind, group: group ?? "", namespace, name, issueId,
+        ackIssueReason: ackIssueReason(issueReason) });`,
+  },
+  {
+    file: 'web/src/components/diagnose/LocalDiagnoseAction.tsx',
+    find: `            : d.hosted
+              ? \`Sends this resource's context`,
+    replace: `            : d.selectedAgent === ACK_INVESTIGATION_AGENT
+              ? "Review resource information before sending to ACK Agent"
+              : d.hosted
+              ? \`Sends this resource's context`,
+  },
+  {
+    file: 'web/src/components/home/HomeView.tsx',
+    find: `<IssueDiagnoseButton size="compact" issueId={issue.id} kind={ref.kind}`,
+    replace: `<IssueDiagnoseButton size="compact" issueId={issue.id} issueReason={issue.reason} kind={ref.kind}`,
+  },
+  {
+    file: 'web/src/components/issues/IssuesPane.tsx',
+    find: `                <IssueDiagnoseButton
+                  issueId={issue.id}`,
+    replace: `                <IssueDiagnoseButton
+                  issueId={issue.id}
+                  issueReason={issue.reason}`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `export function InvestigationView({`,
+    replace: `import { ACK_INVESTIGATION_AGENT, ACK_INVESTIGATION_NOTICE, AckFollowupPreview } from '@gw/AckInvestigationDisclosure';
+
+export function InvestigationView({`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `  const { kind, namespace, name } = run;`,
+    replace: `  const { kind, namespace, name } = run;
+  const ackInvestigation = run.agent === ACK_INVESTIGATION_AGENT;`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `  const [input, setInput] = useState("");`,
+    replace: `  const [input, setInput] = useState("");
+  const [pendingACKQuestion, setPendingACKQuestion] = useState<string | null>(null);`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `          case "history_unavailable":
+            setHistoryUnavailable({`,
+    replace: `          case "history_unavailable":
+            if (ackInvestigation && ev.retryable !== true) {
+              discardACKHistory();
+            }
+            setHistoryUnavailable({`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `      onClosed: (reason) => {
+        stopReveal();`,
+    replace: `      onClosed: (reason) => {
+        if (ackInvestigation && reason === "unavailable") discardACKHistory();
+        stopReveal();`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `  const updateTurns = (fn: (prev: Turn[]) => Turn[]) => {`,
+    replace: `  const discardACKHistory = () => {
+    stopReveal();
+    revealBufRef.current = "";
+    turnsRef.current = [];
+    replayTurnsRef.current = [];
+    streamInFlightRef.current = false;
+    setTurns([]);
+    setInput("");
+    setPendingACKQuestion(null);
+    refreshRuns();
+  };
+  const updateTurns = (fn: (prev: Turn[]) => Turn[]) => {`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `  const submitFollowup = () => {
+    const q = input.trim();
+    if (!q || interactionsBlocked) return;
+    setInput("");`,
+    replace: `  const submitFollowup = () => {
+    const q = input.trim();
+    if (!q || interactionsBlocked) return;
+    if (ackInvestigation) {
+      setPendingACKQuestion(q);
+      return;
+    }
+    sendFollowup(q);
+  };
+  const sendFollowup = (q: string) => {
+    if (interactionsBlocked) return;
+    setPendingACKQuestion(null);
+    setInput("");`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `    addTurn(run.id, { question: q }).catch((e) => {`,
+    replace: `    addTurn(run.id, { question: q, ...(ackInvestigation && { ackConfirmed: true }) }).catch((e) => {`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `      ) : (
+        <div className="flex items-end gap-2">
+          <textarea
+            ref={composerRef}`,
+    replace: `      ) : pendingACKQuestion && canAskQuestion ? (
+        <AckFollowupPreview
+          question={pendingACKQuestion}
+          onSend={() => sendFollowup(pendingACKQuestion)}
+          onEdit={() => {
+            setPendingACKQuestion(null);
+            requestAnimationFrame(() => composerRef.current?.focus());
+          }}
+        />
+      ) : (
+        <div className="flex items-end gap-2">
+          <textarea
+            ref={composerRef}`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                submitFollowup();`,
+    replace: `              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                submitFollowup();`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `            aria-label="Send follow-up"`,
+    replace: `            aria-label={ackInvestigation ? "Preview follow-up" : "Send follow-up"}`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `      {example ? (
+        <div
+          data-investigation-example`,
+    replace: `      {ackInvestigation && (
+        <p className="border-b border-theme-border bg-theme-elevated px-3 py-2 text-xs text-theme-text-secondary">
+          {ACK_INVESTIGATION_NOTICE}
+        </p>
+      )}
+      {example ? (
+        <div
+          data-investigation-example`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `                  Agent reasoning and tool calls`,
+    replace: `                  {ackInvestigation ? "ACK Agent conversation" : "Agent reasoning and tool calls"}`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `                            ? "Reasoning and tool activity will appear here."`,
+    replace: `                            ? (ackInvestigation ? "ACK Agent responses will appear here." : "Reasoning and tool activity will appear here.")`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `                          section="conclusion"
+                          animate={currentAssessment.animateResult !== false}`,
+    replace: `                          section="conclusion"
+                          followup={ackInvestigation}
+                          animate={currentAssessment.animateResult !== false}`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `                            ? "Earlier assessment"
+                            : assessmentNeedsCurrentStateVerification
+                            ? "Assessment before apply"`,
+    replace: `                            ? "Earlier assessment"
+                            : ackInvestigation
+                            ? "ACK Agent guidance (not verified)"
+                            : assessmentNeedsCurrentStateVerification
+                            ? "Assessment before apply"`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `                  <InvestigationEvidencePane
+                    projection={projection}`,
+    replace: `                  {!ackInvestigation && <InvestigationEvidencePane
+                    projection={projection}`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `                    recordNotes={recordNotes}
+                  />`,
+    replace: `                    recordNotes={recordNotes}
+                  />}`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `                  Current assessment, evidence, and next steps`,
+    replace: `                  {ackInvestigation ? "ACK Agent guidance (not verified)" : "Current assessment, evidence, and next steps"}`,
+  },
   // ── Helm Catalog：管理当前集群的共享仓库 ──
   {
     file: 'web/src/components/helm/ChartBrowser.tsx',
@@ -356,6 +752,7 @@ import { GatewayAccessSettings } from '@gw/GatewayAccessSettings'
 `,
     replace: `import { GatewayAccessSettings } from '@gw/GatewayAccessSettings'
 import { GatewayAcrSettings } from '@gw/GatewayAcrSettings'
+import { GatewayAckAgentSettings } from '@gw/GatewayAckAgentSettings'
 `,
   },
   {
@@ -365,22 +762,23 @@ import { GatewayAcrSettings } from '@gw/GatewayAcrSettings'
     replace: `    { id: 'access', label: 'Access', icon: Users, ownerOnly: false, dirty: false },
     // Gateway-only, super-admin-only: Aliyun ACR connection for image suggestions.
     { id: 'acr', label: 'Image registry', icon: Container, ownerOnly: false, dirty: false },
+    { id: 'ack-agent', label: 'ACK Agent', icon: Bot, ownerOnly: false, dirty: false },
 `,
   },
   {
     file: 'web/src/components/settings/SettingsDialog.tsx',
     find: `  ] as NavItemDef[]).filter((item) => (item.id !== 'substrate' || showSubstrate) && (item.id !== 'cost' || !costDisabled) && (item.id !== 'clusters' || (capabilities?.multiClusterGateway && gatewayAdminMe?.admin === true)) && (item.id !== 'access' || (capabilities?.multiClusterGateway && gatewayAdminMe?.admin === true)))`,
-    replace: `  ] as NavItemDef[]).filter((item) => (item.id !== 'substrate' || showSubstrate) && (item.id !== 'cost' || !costDisabled) && (item.id !== 'clusters' || (capabilities?.multiClusterGateway && gatewayAdminMe?.admin === true)) && (item.id !== 'access' || (capabilities?.multiClusterGateway && gatewayAdminMe?.admin === true)) && (item.id !== 'acr' || (capabilities?.multiClusterGateway && gatewayAdminMe?.admin === true)))`,
+    replace: `  ] as NavItemDef[]).filter((item) => (item.id !== 'substrate' || showSubstrate) && (item.id !== 'cost' || !costDisabled) && (item.id !== 'clusters' || (capabilities?.multiClusterGateway && gatewayAdminMe?.admin === true)) && (item.id !== 'access' || (capabilities?.multiClusterGateway && gatewayAdminMe?.admin === true)) && ((item.id !== 'acr' && item.id !== 'ack-agent') || (capabilities?.multiClusterGateway && gatewayAdminMe?.admin === true)))`,
   },
   {
     file: 'web/src/components/settings/SettingsDialog.tsx',
     find: `            {!configData && !['overview', 'perms', 'clusters', 'access', 'ai', 'privacy', 'substrate'].includes(section) ? (`,
-    replace: `            {!configData && !['overview', 'perms', 'clusters', 'access', 'acr', 'ai', 'privacy', 'substrate'].includes(section) ? (`,
+    replace: `            {!configData && !['overview', 'perms', 'clusters', 'access', 'acr', 'ack-agent', 'ai', 'privacy', 'substrate'].includes(section) ? (`,
   },
   {
     file: 'web/src/components/settings/SettingsDialog.tsx',
     find: `            {operatorManaged && section !== 'perms' && section !== 'clusters' && section !== 'access' && section !== 'ai' && section !== 'privacy' && section !== 'substrate' && <div className="mb-4"><OperatorManagedNotice /></div>}`,
-    replace: `            {operatorManaged && section !== 'perms' && section !== 'clusters' && section !== 'access' && section !== 'acr' && section !== 'ai' && section !== 'privacy' && section !== 'substrate' && <div className="mb-4"><OperatorManagedNotice /></div>}`,
+    replace: `            {operatorManaged && section !== 'perms' && section !== 'clusters' && section !== 'access' && section !== 'acr' && section !== 'ack-agent' && section !== 'ai' && section !== 'privacy' && section !== 'substrate' && <div className="mb-4"><OperatorManagedNotice /></div>}`,
   },
   {
     file: 'web/src/components/settings/SettingsDialog.tsx',
@@ -408,6 +806,10 @@ import { GatewayAcrSettings } from '@gw/GatewayAcrSettings'
               </div>
             </div>
 
+            {open && section === 'ack-agent' && capabilities?.multiClusterGateway && gatewayAdminMe?.admin === true && (
+              <div role="tabpanel"><GatewayAckAgentSettings /></div>
+            )}
+
             {/* Connection — Cluster + Server merged */}`,
   },
   {
@@ -420,6 +822,7 @@ import { GatewayAcrSettings } from '@gw/GatewayAcrSettings'
   | 'clusters'
   | 'access'
   | 'acr'
+  | 'ack-agent'
 `,
   },
 
@@ -1013,6 +1416,17 @@ import { useReplicaScaling } from '@gw/workloadTarget'`,
         validatePreview?.(refreshed, reviewedYaml, true)
         return { ...refreshed, reviewedYaml }
       } : undefined}`,
+  },
+  // 多资源创建时，向导从真实回执中定位工作负载；既有调用方仍可只使用首条回执。
+  {
+    file: 'packages/k8s-ui/src/components/shared/CreateResourceDialog.tsx',
+    find: `  onCreated?: (result: ApplyResult, submittedYaml: string) => void`,
+    replace: `  onCreated?: (result: ApplyResult, submittedYaml: string, results: ApplyResult[]) => void`,
+  },
+  {
+    file: 'packages/k8s-ui/src/components/shared/CreateResourceDialog.tsx',
+    find: `        onCreated(results[0], submittedYaml)`,
+    replace: `        onCreated(results[0], submittedYaml, results)`,
   },
   // 编辑流程可能补回当前副本数；只把二次审查通过的 YAML 用于展示和提交，
   // 写入失败时从原草稿重新预览，避免把补回的副本数当成用户要求修改的值。
@@ -2954,6 +3368,236 @@ import { CreateNetworkPolicyAction } from '@gw/CreateNetworkPolicyAction'
     file: 'web/src/components/cost/WorkloadCostTab.tsx',
     find: `{costSourceLabel(source)} &middot; {costFreshnessLabel(source, source === 'kubecost' ? currentWindow : '1h', currentQuery.data?.dataThrough)}.{' '}`,
     replace: `{costSourceLabel(source)} &middot; {costFreshnessLabel(source, source === 'kubecost' || (source as string) === 'ack' ? currentWindow : '1h', currentQuery.data?.dataThrough)}.{' '}`,
+  },
+
+  {
+    file: 'web/src/components/cost/CostView.tsx',
+    find: `<CostTrendChart namespaceScoped={namespaceScopeCount > 0} />`,
+    replace: `<CostTrendChart namespaceScoped={namespaceScopeCount > 0} ackOverview={(data.source as string) === 'ack'} />`,
+  },
+  {
+    file: 'web/src/components/cost/CostTrendChart.tsx',
+    find: `export function CostTrendChart({ namespaceScoped = false }: { namespaceScoped?: boolean }) {
+  const [timeRange, setTimeRange] = useState<CostTimeRange>('24h')
+  const { data, isLoading } = useOpenCostTrend(timeRange)
+
+  if (isLoading) {`,
+    replace: `export function CostTrendChart({ namespaceScoped = false, ackOverview = false }: { namespaceScoped?: boolean; ackOverview?: boolean }) {
+  const [selectedRange, setTimeRange] = useState<CostTimeRange>()
+  const timeRange = selectedRange ?? (ackOverview ? '6h' : '24h')
+  const { data: trend, isLoading, isFetching, isPlaceholderData, isError, refetch } = useOpenCostTrend(timeRange)
+  const showACK = ackOverview || (trend?.source as string) === 'ack'
+  const data = showACK && isPlaceholderData ? undefined : trend
+  const ackLoading = showACK && (isLoading || isPlaceholderData || (isFetching && !data?.available))
+
+  if (isLoading && !showACK) {`,
+  },
+  {
+    file: 'web/src/components/cost/CostTrendChart.tsx',
+    find: `  if (!data || ((!data.available || !data.series?.length) && !showKubecostUnavailable && !withheld)) {
+    return null
+  }
+
+  const currency = data.currency ?? DEFAULT_COST_CURRENCY
+  const retentionNote = data.available ? kubecostRetentionNote(data.series ?? [], data.windowStart, data.windowEnd) : null
+  const dataThrough = data.source === 'kubecost' ? costDataThroughLabel(data.dataThrough) : ''
+  const stale = data.source === 'kubecost' && kubecostTrendIsStale(data.dataThrough, timeRange)
+  const lag = stale ? formatCompactAge(data.dataThrough) : ''`,
+    replace: `  const hasSeries = data?.available && !!data.series?.length
+  if (!showACK && !hasSeries && !showKubecostUnavailable && !withheld) {
+    return null
+  }
+
+  const currency = data?.currency ?? DEFAULT_COST_CURRENCY
+  const isACK = (data?.source as string) === 'ack'
+  const step = isACK && data && 'step' in data && typeof data.step === 'string' ? data.step : undefined
+  const bucketStarts = isACK && data && 'bucketStarts' in data ? data.bucketStarts as Record<number, number> : undefined
+  const retentionNote = data?.available && !isACK ? kubecostRetentionNote(data.series ?? [], data.windowStart, data.windowEnd) : null
+  const dataThrough = data?.source === 'kubecost' ? costDataThroughLabel(data.dataThrough) : ''
+  const stale = data?.source === 'kubecost' && kubecostTrendIsStale(data.dataThrough, timeRange)
+  const lag = stale ? formatCompactAge(data?.dataThrough) : ''`,
+  },
+  {
+    file: 'web/src/components/cost/CostTrendChart.tsx',
+    find: `              {data.source === 'kubecost'
+                ? \`Retained Kubecost namespace cost (\${currency}/hr)\${dataThrough ? \` · data through \${dataThrough}\` : ''}\${lag ? \` · \${lag} behind\` : ''}\`
+                : \`Historical OpenCost CPU and memory allocation (\${currency}/hr)\`}`,
+    replace: `              {data?.source === 'kubecost'
+                ? \`Retained Kubecost namespace cost (\${currency}/hr)\${dataThrough ? \` · data through \${dataThrough}\` : ''}\${lag ? \` · \${lag} behind\` : ''}\`
+                : isACK || (showACK && !hasSeries)
+                  ? step ? \`ACK namespace cost (\${currency}/hr) · \${step} buckets\` : 'ACK cost suite'
+                  : \`Historical OpenCost CPU and memory allocation (\${currency}/hr)\`}`,
+  },
+  {
+    file: 'web/src/components/cost/CostTrendChart.tsx',
+    find: `            {kubecostTrendUnavailableMessage(data.reason, namespaceScoped)}`,
+    replace: `            {kubecostTrendUnavailableMessage(data?.reason, namespaceScoped)}`,
+  },
+  {
+    file: 'web/src/components/cost/CostTrendChart.tsx',
+    find: `            <CostTrendWithheldNote withholding={withheld} />
+          </div>
+        ) : (
+          <>
+            <StackedAreaChart
+              series={data.series ?? []}
+              currency={currency}
+              windowStart={data.windowStart}
+              windowEnd={data.windowEnd}
+            />
+            <div className="h-4 mt-1 text-[10px] text-theme-text-tertiary">{retentionNote}</div>
+            <ChartLegend series={data.series ?? []} />`,
+    replace: `            <CostTrendWithheldNote withholding={withheld} />
+          </div>
+        ) : showACK && (ackLoading || !hasSeries) ? (
+          <div className="min-h-[268px] flex flex-col items-center justify-center gap-2 px-6 text-center text-xs text-theme-text-tertiary">
+            <div role="status" className="flex items-center gap-2">
+              {ackLoading ? <><Loader2 aria-hidden="true" className="w-4 h-4 animate-spin" />Loading cost trend…</>
+                : isError || !data || data.reason === 'query_error' || data.reason === 'access_denied'
+                  ? 'Could not load the cost trend for this range. The cost overview is unaffected.'
+                  : 'No cost trend data for this range.'}
+            </div>
+            {!ackLoading && <button type="button" className="text-accent-text hover:underline" onClick={() => void refetch()}>Try again</button>}
+          </div>
+        ) : (
+          <>
+            <StackedAreaChart
+              key={showACK ? timeRange : undefined}
+              series={data?.series ?? []}
+              currency={currency}
+              windowStart={data?.windowStart}
+              windowEnd={data?.windowEnd}
+              bucketStarts={bucketStarts}
+            />
+            <div className="h-4 mt-1 text-[10px] text-theme-text-tertiary">{retentionNote}</div>
+            <ChartLegend series={data?.series ?? []} />`,
+  },
+  {
+    file: 'web/src/components/cost/CostTrendChart.tsx',
+    find: `  windowEnd,
+}: {
+  series: OpenCostTrendSeries[]
+  currency: string
+  windowStart?: number
+  windowEnd?: number
+}) {`,
+    replace: `  windowEnd,
+  bucketStarts,
+}: {
+  series: OpenCostTrendSeries[]
+  currency: string
+  windowStart?: number
+  windowEnd?: number
+  bucketStarts?: Record<number, number>
+}) {`,
+  },
+  {
+    file: 'web/src/components/cost/CostTrendChart.tsx',
+    find: `    if (timestamps.length < 2) return null
+
+    const dataMinTs = timestamps[0]`,
+    replace: `    if (timestamps.length < (bucketStarts ? 1 : 2)) return null
+
+    const dataMinTs = bucketStarts?.[timestamps[0]] ?? timestamps[0]`,
+  },
+  {
+    file: 'web/src/components/cost/CostTrendChart.tsx',
+    find: `    const maxTs = windowEnd && windowEnd > dataMaxTs ? windowEnd : dataMaxTs
+
+    const seriesLookups`,
+    replace: `    const maxTs = windowEnd && windowEnd > dataMaxTs ? windowEnd : dataMaxTs
+    if (maxTs <= minTs) return null
+    const buckets = bucketStarts && timestamps.map((end, i) => ({
+      start: Math.max(bucketStarts[end], windowStart ?? minTs, timestamps[i - 1] ?? minTs), end,
+    }))
+
+    const seriesLookups`,
+  },
+  {
+    file: 'web/src/components/cost/CostTrendChart.tsx',
+    find: `    const paths = series.map((_, si) => {
+      const topPoints`,
+    replace: `    const paths = series.map((_, si) => {
+      if (buckets) {
+        let areaPath = '', linePath = ''
+        // ACK 的数值是区间均值，不在桶之间插值，也不填补缺失的整桶。
+        buckets.forEach(({ start, end }, ti) => {
+          if (!(start < end) || !seriesLookups[si].has(end)) return
+          const x = toX(start), right = toX(end)
+          const top = toY(stacked[si][ti]), bottom = toY(si > 0 ? stacked[si - 1][ti] : 0)
+          const edge = \`M\${x},\${top} L\${right},\${top}\`
+          areaPath += \`\${edge} L\${right},\${bottom} L\${x},\${bottom} Z \`
+          linePath += edge + ' '
+        })
+        return { areaPath, linePath, color: SERIES_COLORS[si % SERIES_COLORS.length] }
+      }
+      const topPoints`,
+  },
+  {
+    file: 'web/src/components/cost/CostTrendChart.tsx',
+    find: `    return {
+      timestamps,
+      stacked,`,
+    replace: `    return {
+      timestamps,
+      buckets,
+      stacked,`,
+  },
+  {
+    file: 'web/src/components/cost/CostTrendChart.tsx',
+    find: `  }, [series, currency, plotHeight, plotWidth, windowStart, windowEnd])`,
+    replace: `  }, [series, currency, plotHeight, plotWidth, windowStart, windowEnd, bucketStarts])`,
+  },
+  {
+    file: 'web/src/components/cost/CostTrendChart.tsx',
+    find: `    const { timestamps, minTs, maxTs, seriesLookups, toX } = chartData`,
+    replace: `    const { timestamps, minTs, maxTs, seriesLookups, toX, buckets } = chartData`,
+  },
+  {
+    file: 'web/src/components/cost/CostTrendChart.tsx',
+    find: `    let closestTi = 0
+    let closestDist = Infinity
+    for (let ti = 0; ti < timestamps.length; ti++) {`,
+    replace: `    let closestTi = buckets ? buckets.findIndex(({ start, end }, i) => start < end && ts >= start && (ts < end || (i === buckets.length - 1 && ts === end))) : 0
+    if (closestTi < 0) return null
+    let closestDist = Infinity
+    for (let ti = 0; !buckets && ti < timestamps.length; ti++) {`,
+  },
+  {
+    file: 'web/src/components/cost/CostTrendChart.tsx',
+    find: `    return { ts: closestTs, x: toX(closestTs), total, points }`,
+    replace: `    const bucketStart = buckets?.[closestTi].start
+    return { ts: closestTs, bucketStart, x: bucketStart === undefined ? toX(closestTs) : clampedX, total, points }`,
+  },
+  {
+    file: 'web/src/components/cost/CostTrendChart.tsx',
+    find: `              {new Date(hoverData.ts * 1000).toLocaleString([], {`,
+    replace: `              {hoverData.bucketStart !== undefined && \`\${new Date(hoverData.bucketStart * 1000).toLocaleString([], {
+                month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+              })} – \`}
+              {new Date(hoverData.ts * 1000).toLocaleString([], {`,
+  },
+
+  // ── ACK 连接检查只挂在成本概览确认找不到数据源的空态 ──
+  {
+    file: 'web/src/components/cost/CostView.tsx',
+    find: `import { CostConnectionAction } from './CostConnectionAction'
+`,
+    replace: `import { CostConnectionAction } from './CostConnectionAction'
+import { GatewayCostPrometheusAction } from '@gw/GatewayCostWeightsAction'
+`,
+  },
+  {
+    file: 'web/src/components/cost/CostView.tsx',
+    find: `            </CostConnectionAction>
+            <button
+              onClick={onBack}`,
+    replace: `            </CostConnectionAction>
+            {!withheld && (reason === 'no_cost_source' || reason === 'no_prometheus') && (
+              <GatewayCostPrometheusAction onSynced={() => { void refetch() }} />
+            )}
+            <button
+              onClick={onBack}`,
   },
 
   // ── ACK 成本权重快速调整：成本视图标签行右端（仅网关超管 + adapter 已安装）──

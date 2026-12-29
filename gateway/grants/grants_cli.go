@@ -48,8 +48,8 @@ Projects live inside one cluster — pick the cluster first.
                                                 (pure scope — members access it at their own role)
   revoke-ns <cluster> <name> <namespace>        revoke one
 
-The DSN may also come from RADAR_TIMELINE_POSTGRES_DSN. A running gateway
-reconciles namespace RoleBindings automatically within seconds.`
+Database env: ` + postgresEnvHelp + `.
+A running gateway reconciles namespace RoleBindings automatically within seconds.`
 
 const grantsUsage = `usage: multicluster grants <action> [args] [--postgres-dsn DSN]
 
@@ -59,8 +59,8 @@ const grantsUsage = `usage: multicluster grants <action> [args] [--postgres-dsn 
                                                 grant a user a (cluster, namespace) pair
   revoke <username> <cluster> <namespace>       revoke one
 
-The DSN may also come from RADAR_TIMELINE_POSTGRES_DSN. A running gateway
-reconciles namespace RoleBindings automatically within seconds.`
+Database env: ` + postgresEnvHelp + `.
+A running gateway reconciles namespace RoleBindings automatically within seconds.`
 
 // runGrantsCommand parses the subcommand flags, opens the store and
 // dispatches. kind is "projects" or "grants"; kept separate from main so the
@@ -72,15 +72,15 @@ func runGrantsCommand(kind string, args []string) error {
 	}
 	fs := flag.NewFlagSet(kind, flag.ContinueOnError)
 	fs.Usage = func() { fmt.Fprintln(fs.Output(), usage) }
-	dsn := fs.String("postgres-dsn", os.Getenv("RADAR_TIMELINE_POSTGRES_DSN"),
-		"PostgreSQL DSN of the gateway store. Env: RADAR_TIMELINE_POSTGRES_DSN")
+	fs.String("postgres-dsn", "", postgresDSNFlagHelp)
 	if err := fs.Parse(reorderAdminsArgs(args)); err != nil {
 		return err
 	}
-	if *dsn == "" {
-		return errors.New("--postgres-dsn is required (or RADAR_TIMELINE_POSTGRES_DSN)")
+	dsn, err := resolvePostgresDSN(fs)
+	if err != nil {
+		return err
 	}
-	store, err := openClusterStore(*dsn)
+	store, err := openClusterStore(dsn)
 	if err != nil {
 		return err
 	}

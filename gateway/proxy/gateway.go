@@ -117,6 +117,8 @@ type gateway struct {
 	// acrClientFor is the test seam for the ACR endpoint (gateway_acr.go);
 	// the picker itself fetches live, no gateway-side inventory cache.
 	acrClientFor func(acrConfig) *acrClient
+	ackAgentHTTP *http.Client // 可选测试传输层，正式环境固定访问 ACK OpenAPI。
+	ackRuns      ackInvestigationStore
 
 	helmIndexClient *http.Client
 
@@ -209,10 +211,11 @@ func (g *gateway) proxyFor(c *child) *httputil.ReverseProxy {
 		// A canceled context means the caller hung up mid-forward (SSE
 		// streams cut on refresh/navigation, aborted fetches, shutdown):
 		// client-side noise, not a child failure — debug level only.
+		username := r.Header.Get("X-Forwarded-User")
 		if errors.Is(err, context.Canceled) {
-			debugf("[multicluster] proxy %s: %v", name, err)
+			debugf("[multicluster] proxy %s: %v user=%q", name, err, username)
 		} else {
-			log.Printf("[multicluster] proxy %s: %v", name, err)
+			log.Printf("[multicluster] proxy %s: %v user=%q", name, err, username)
 		}
 		if isNavigation(r) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -391,6 +394,9 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(path, "/api/clusters/")
 		i := strings.Index(rest, "/")
 		g.handleClusterCostWeights(w, r, rest[:i])
+	case strings.HasPrefix(path, "/api/clusters/") && isClusterCostPrometheusPath(strings.TrimPrefix(path, "/api/clusters/")):
+		rest := strings.TrimPrefix(path, "/api/clusters/")
+		g.handleClusterCostPrometheus(w, r, rest[:strings.IndexByte(rest, '/')])
 	case strings.HasPrefix(path, "/api/clusters/") && (r.Method == http.MethodDelete || r.Method == http.MethodPatch):
 		name := strings.TrimPrefix(path, "/api/clusters/")
 		if r.Method == http.MethodDelete {
@@ -411,6 +417,8 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveApplyRequestsAPI(w, r)
 	case strings.HasPrefix(path, "/api/acr/"):
 		g.serveAcrAPI(w, r)
+	case strings.HasPrefix(path, "/api/ack-agent/"):
+		g.serveACKAgentAPI(w, r)
 	case path == "/api/admins/me":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -500,6 +508,9 @@ func (g *gateway) serveCluster(w http.ResponseWriter, r *http.Request, path stri
 	}
 	if c.removing.Load() {
 		http.Error(w, "cluster removal in progress", http.StatusServiceUnavailable)
+		return
+	}
+	if g.interceptACKInvestigation(w, r, c, session) {
 		return
 	}
 	if g.interceptHelmRepositoryWrite(w, r, c) || g.interceptProjectNodeAction(w, r, c, user) || g.interceptAssignedNodeRead(w, r, c, user) {

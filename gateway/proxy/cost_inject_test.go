@@ -192,6 +192,75 @@ func TestACKInjectFailClosed(t *testing.T) {
 	})
 }
 
+func TestACKInjectOverviewTrend(t *testing.T) {
+	gw, _, _ := nodeVisGateway(t)
+	fixture := ackFixture(t, `{"data":[
+		{"shop":{"properties":{"namespace":"shop"},"start":"2026-12-23T00:00:00Z","end":"2026-12-23T12:00:00Z","cost":24}},
+		{"shop":{"properties":{"namespace":"shop"},"start":"2026-12-23T12:00:00Z","end":"2026-12-24T00:00:00Z","cost":36}}
+	]}`)
+	calls := 0
+	gw.ackSourceFor = func(ClusterRecord) (*ackSource, error) {
+		return &ackSource{fetch: func(_ context.Context, params map[string]string) (*ackCostResponse, error) {
+			calls++
+			if len(params) != 3 || params["window"] != "24h" || params["step"] != "12h" || params["aggregate"] != "namespace" {
+				t.Fatalf("unexpected Cost V2 params: %v", params)
+			}
+			return fixture, nil
+		}}, nil
+	}
+	resp := nodeVisResp("GET", "/c/alpha/api/opencost/trend?range=24h&window=1h&step=1m", "bob@example.com", ackUnavailableBody)
+	if err := gw.injectACKCost(resp); err != nil {
+		t.Fatal(err)
+	}
+	var out ackOverviewTrend
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || !out.Available || out.Source != "ack" || out.Range != "24h" || out.Step != "12h" || len(out.Series) != 1 {
+		t.Fatalf("calls = %d, trend = %+v", calls, out)
+	}
+	points := out.Series[0].DataPoints
+	if len(points) != 2 || points[0].Value != 2 || points[1].Value != 3 || points[1].Timestamp-points[0].Timestamp != 12*3600 {
+		t.Fatalf("points = %+v", points)
+	}
+	if len(out.BucketStarts) != 2 || out.BucketStarts[points[0].Timestamp] != out.WindowStart || out.BucketStarts[points[1].Timestamp] != points[0].Timestamp {
+		t.Fatalf("bucket starts = %v, window starts at %d", out.BucketStarts, out.WindowStart)
+	}
+}
+
+func TestACKInjectOverviewTrendUnavailable(t *testing.T) {
+	gw, _, _ := nodeVisGateway(t)
+	gw.ackSourceFor = func(ClusterRecord) (*ackSource, error) {
+		return &ackSource{fetch: func(_ context.Context, params map[string]string) (*ackCostResponse, error) {
+			switch params["window"] {
+			case "7d":
+				return nil, context.DeadlineExceeded
+			case "6h":
+				return &ackCostResponse{}, nil
+			default:
+				t.Fatalf("unexpected Cost V2 params: %v", params)
+				return nil, nil
+			}
+		}}, nil
+	}
+	for _, c := range []struct{ requested, label, step, reason string }{
+		{"", "6h", "3h", opencost.ReasonNoMetrics},
+		{"7d", "7d", "24h", opencost.ReasonQueryError},
+	} {
+		resp := nodeVisResp("GET", "/c/alpha/api/opencost/trend?range="+c.requested, "bob@example.com", ackUnavailableBody)
+		if err := gw.injectACKCost(resp); err != nil {
+			t.Fatal(err)
+		}
+		var out ackOverviewTrend
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Available || out.Source != "ack" || out.Range != c.label || out.Step != c.step || out.Reason != c.reason || len(out.Series) != 0 {
+			t.Fatalf("unavailable trend = %+v", out)
+		}
+	}
+}
+
 func TestACKInjectWorkloadSurfaces(t *testing.T) {
 	gw, _, _ := nodeVisGateway(t)
 	gw.ackSourceFor = func(ClusterRecord) (*ackSource, error) {

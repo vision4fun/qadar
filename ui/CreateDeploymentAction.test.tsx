@@ -60,7 +60,7 @@ async function render(namespaces: string[] = []) {
 
 async function openWizard(namespaces: string[] = []) {
   await render(namespaces)
-  await act(async () => (container.querySelector('[aria-label="Create Deployment"]') as HTMLButtonElement).click())
+  await act(async () => (container.querySelector('[aria-label="Create application"]') as HTMLButtonElement).click())
 }
 
 // Dialogs portal to document.body, so queries go there, not to the container.
@@ -91,7 +91,7 @@ async function type(id: string, value: string) {
 // Label-wrapped controls (TextField/SelectField/CheckField) are addressed by
 // their visible label; row editors expose aria-labels instead.
 function control(label: string): HTMLInputElement | HTMLSelectElement {
-  const wrapper = [...document.body.querySelectorAll('label')].find((l) => l.textContent?.trim() === label)
+  const wrapper = [...document.body.querySelectorAll('label')].find((l) => l.firstElementChild?.textContent?.trim() === label)
   const el = wrapper?.querySelector('input, select')
   if (!el) throw new Error(`field not found: ${label}`)
   return el as HTMLInputElement
@@ -106,17 +106,18 @@ async function setField(label: string, value: string) {
   })
 }
 
-function ariaInput(label: string): HTMLInputElement {
+function ariaInput(label: string): HTMLInputElement | HTMLSelectElement {
   const el = document.body.querySelector(`[aria-label="${label}"]`)
   if (!el) throw new Error(`aria input not found: ${label}`)
-  return el as HTMLInputElement
+  return el as HTMLInputElement | HTMLSelectElement
 }
 
 async function typeAria(label: string, value: string) {
   const el = ariaInput(label)
   await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(el, value)
-    el.dispatchEvent(new Event('input', { bubbles: true }))
+    const select = el instanceof HTMLSelectElement
+    Object.getOwnPropertyDescriptor(select ? HTMLSelectElement.prototype : HTMLInputElement.prototype, 'value')?.set?.call(el, value)
+    el.dispatchEvent(new Event(select ? 'change' : 'input', { bubbles: true }))
   })
 }
 
@@ -188,6 +189,76 @@ describe('CreateDeploymentAction', () => {
       imagePullPolicy: 'IfNotPresent',
       ports: [{ containerPort: 8080, protocol: 'TCP' }],
     })
+  })
+
+  it('creates a DaemonSet with no replicas, retaining shared form settings and native update strategy', async () => {
+    await openWizard(['prod'])
+    await fillBasics()
+    await setField('Workload type', 'DaemonSet')
+    expect(document.getElementById('gw-create-deployment-replicas')).toBeNull()
+    await type('app-group', 'shop')
+    await click('Linux nodes only')
+    await setField('Update strategy', 'RollingUpdate')
+    await setField('Max unavailable', '0')
+    expect(button('Review manifest')).toBeUndefined()
+    await setField('Max unavailable', '2')
+    await click('Review manifest')
+    const obj = yaml.parse(editor.props.initialYaml)
+    expect(obj.kind).toBe('DaemonSet')
+    expect(obj.spec).not.toHaveProperty('replicas')
+    expect(obj.spec).not.toHaveProperty('strategy')
+    expect(obj.spec.updateStrategy).toEqual({ type: 'RollingUpdate', rollingUpdate: { maxUnavailable: 2 } })
+    expect(obj.spec.selector.matchLabels).toEqual({ 'radar.skyhook.io/daemonsets': 'checkout-api' })
+    expect(obj.spec.template.metadata.labels).toEqual({ ...obj.spec.selector.matchLabels, 'app.kubernetes.io/name': 'shop' })
+    expect(obj.spec.template.spec.containers[0].image).toBe('ghcr.io/acme/checkout-api:v1.0.0')
+    expect(obj.spec.template.spec.affinity.nodeAffinity).toBeDefined()
+    await act(async () => editor.props.onCreated({ ...obj.metadata, kind: obj.kind, apiVersion: obj.apiVersion }))
+    expect(opened).toEqual([{ kind: 'daemonsets', namespace: 'prod', name: 'checkout-api', group: 'apps' }])
+  })
+
+  it('creates a headless Service followed by a StatefulSet with per-Pod storage and uses the workload receipt', async () => {
+    await openWizard()
+    await fillBasics()
+    await setField('Workload type', 'StatefulSet')
+    await type('replicas', '3')
+    await setField('Update strategy', 'RollingUpdate')
+    await setField('Partition', '1')
+    await click('Add volume')
+    await typeAria('Volume type 1', 'claimTemplate')
+    await typeAria('Volume name 1', 'data')
+    await typeAria('Volume mount path 1', '/data')
+    expect(button('Review manifest')).toBeUndefined()
+    await typeAria('Storage size for volume 1', '10')
+    await typeAria('StorageClass for volume 1', 'fast')
+    await click('Review manifest')
+    const [svc, sts] = yaml.parseAllDocuments(editor.props.initialYaml).map((doc) => doc.toJS())
+    expect(editor.props.initialMode).toBe('create')
+    expect(editor.props.lockMode).toBe(true)
+    expect(svc).toEqual({ apiVersion: 'v1', kind: 'Service', metadata: { name: 'headless-checkout-api', namespace: 'prod' }, spec: { clusterIP: 'None', selector: { 'radar.skyhook.io/statefulsets': 'checkout-api' } } })
+    expect(sts.kind).toBe('StatefulSet')
+    expect(sts.spec).toMatchObject({ serviceName: svc.metadata.name, replicas: 3, selector: { matchLabels: svc.spec.selector }, updateStrategy: { type: 'RollingUpdate', rollingUpdate: { partition: 1 } } })
+    expect(sts.spec.volumeClaimTemplates).toEqual([{ metadata: { name: 'data' }, spec: { accessModes: ['ReadWriteOnce'], resources: { requests: { storage: '10Gi' } }, storageClassName: 'fast' } }])
+    expect(sts.spec.template.spec).not.toHaveProperty('volumes')
+    expect(sts.spec.template.spec.containers[0].volumeMounts).toEqual([{ name: 'data', mountPath: '/data' }])
+    const receipts = [svc, sts].map((obj) => ({ ...obj.metadata, kind: obj.kind, apiVersion: obj.apiVersion, created: true }))
+    await act(async () => editor.props.onCreated(receipts[0], editor.props.initialYaml, receipts))
+    expect(opened).toEqual([{ kind: 'statefulsets', namespace: 'prod', name: 'checkout-api', group: 'apps' }])
+  })
+
+  it('asks before replacing edited YAML after a type switch, and does not modify an existing governing Service', async () => {
+    await openWizard()
+    await fillBasics()
+    await click('Review manifest')
+    await act(async () => editor.props.onBack(`${editor.props.initialYaml}# handwritten\n`))
+    await setField('Workload type', 'StatefulSet')
+    await setField('Governing Service mode', 'existing')
+    expect(button('Review manifest')).toBeUndefined()
+    await type('service-name', 'existing-headless')
+    await click('Review manifest')
+    expect(document.body.textContent).toContain('Replace the current manifest?')
+    await click('Replace manifest')
+    expect(yaml.parse(editor.props.initialYaml)).toMatchObject({ kind: 'StatefulSet', spec: { serviceName: 'existing-headless' } })
+    expect(editor.props.initialYaml).not.toContain('# handwritten')
   })
 
   it('stamps the application group entered at the top of the form as app.kubernetes.io/name', async () => {

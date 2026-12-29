@@ -241,31 +241,36 @@ export function ProbeEditor({ probe, onChange, title, hint }: { probe: Probe; on
   )
 }
 
-export function VolumesEditor({ rows, onChange }: { rows: VolumeRow[]; onChange: (rows: VolumeRow[]) => void }) {
+export function VolumesEditor({ rows, onChange, allowClaimTemplates = false }: { rows: VolumeRow[]; onChange: (rows: VolumeRow[]) => void; allowClaimTemplates?: boolean }) {
   const set = (index: number, patch: Partial<VolumeRow>) => onChange(updateRow(rows, index, patch))
   return (
     <div className="space-y-2">
       {rows.map((row, index) => (
         <RowShell key={index} onRemove={() => onChange(rows.filter((_, i) => i !== index))} removeLabel={`Remove volume ${index + 1}`}>
-          <select aria-label={`Volume type ${index + 1}`} className={MINI} value={row.type} onChange={(event) => set(index, { type: event.target.value as VolumeRow['type'] })}>
+          <select aria-label={`Volume type ${index + 1}`} className={MINI} value={row.type} onChange={(event) => set(index, { type: event.target.value as VolumeRow['type'], source: '' })}>
             <option value="emptyDir">Local storage (emptyDir)</option>
             <option value="hostPath">Host path (hostPath)</option>
             <option value="pvc">Claim (PersistentVolumeClaim)</option>
+            {(allowClaimTemplates || row.type === 'claimTemplate') && <option value="claimTemplate" disabled={!allowClaimTemplates}>Per-Pod claim template</option>}
           </select>
           <input aria-label={`Volume name ${index + 1}`} className={MINI} value={row.name} placeholder="Name" onChange={(event) => set(index, { name: event.target.value })} />
           <input
-            aria-label={`Volume source ${index + 1}`}
+            aria-label={row.type === 'claimTemplate' ? `StorageClass for volume ${index + 1}` : `Volume source ${index + 1}`}
             className={MINI}
             value={row.source}
-            placeholder={row.type === 'hostPath' ? 'Host path, e.g. /data' : row.type === 'pvc' ? 'Claim name' : 'Not used for emptyDir'}
+            placeholder={row.type === 'claimTemplate' ? 'Default StorageClass' : row.type === 'hostPath' ? 'Host path, e.g. /data' : row.type === 'pvc' ? 'Claim name' : 'Not used for emptyDir'}
             disabled={row.type === 'emptyDir'}
             onChange={(event) => set(index, { source: event.target.value })}
           />
           <input aria-label={`Volume mount path ${index + 1}`} className={MINI} value={row.mountPath} placeholder="Mount path in container" onChange={(event) => set(index, { mountPath: event.target.value })} />
           <input aria-label={`Volume sub path ${index + 1}`} className={MINI} value={row.subPath} placeholder="Sub path · optional" onChange={(event) => set(index, { subPath: event.target.value })} />
+          {row.type === 'claimTemplate' && <input aria-label={`Storage size for volume ${index + 1}`} className={MINI} type="number" min="1" step="1" value={row.storageGiB ?? ''} placeholder="Size per Pod (GiB)" onChange={(event) => set(index, { storageGiB: event.target.value })} />}
         </RowShell>
       ))}
       <AddButton label="Add volume" onClick={() => onChange([...rows, { type: 'emptyDir', name: '', source: '', mountPath: '', subPath: '' }])} />
+      {allowClaimTemplates && rows.some((row) => row.type === 'claimTemplate') && (
+        <p className="text-xs text-theme-text-tertiary">Each Pod gets its own ReadWriteOnce claim. Leaving StorageClass blank uses the cluster default.</p>
+      )}
     </div>
   )
 }
@@ -285,11 +290,12 @@ function PresetChips({ presets, onPick }: { presets: { label: string; row: Affin
   )
 }
 
-export function AffinityEditor({ rows, onChange, what, needsTopology }: {
+export function AffinityEditor({ rows, onChange, what, needsTopology, presetAppKey = 'app' }: {
   rows: AffinityRow[]
   onChange: (rows: AffinityRow[]) => void
   what: string
   needsTopology: boolean
+  presetAppKey?: string
 }) {
   const set = (index: number, patch: Partial<AffinityRow>) => onChange(updateRow(rows, index, patch))
   const setCond = (index: number, ci: number, patch: Partial<AffinityCondition>) =>
@@ -307,8 +313,8 @@ export function AffinityEditor({ rows, onChange, what, needsTopology }: {
           { label: 'Prefer same zone as app', row: { mode: 'preferred', conditions: [{ key: 'app', operator: 'In', values: '' }], topologyKey: 'topology.kubernetes.io/zone' } },
         ]
       : [
-          { label: 'Spread across nodes', row: { mode: 'required', conditions: [{ key: 'app', operator: 'In', values: '' }], topologyKey: 'kubernetes.io/hostname' } },
-          { label: 'Prefer spreading across zones', row: { mode: 'preferred', conditions: [{ key: 'app', operator: 'In', values: '' }], topologyKey: 'topology.kubernetes.io/zone' } },
+          { label: 'Spread across nodes', row: { mode: 'required', conditions: [{ key: presetAppKey, operator: 'In', values: '' }], topologyKey: 'kubernetes.io/hostname' } },
+          { label: 'Prefer spreading across zones', row: { mode: 'preferred', conditions: [{ key: presetAppKey, operator: 'In', values: '' }], topologyKey: 'topology.kubernetes.io/zone' } },
         ]
   return (
     <div className="space-y-2">

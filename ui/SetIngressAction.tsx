@@ -14,18 +14,86 @@ import yaml from 'yaml'
 import { ActionConfirmDialog, ConfirmDialog } from '@skyhook-io/k8s-ui'
 import { validateRFC1123Label, validateRFC1123Subdomain, validatePort } from '@skyhook-io/k8s-ui/utils/validators'
 import { useResources } from '@radar-web/api/client'
+import { useAPIResources } from '@radar-web/api/apiResources'
 import { useConnection } from '@radar-web/context/ConnectionContext'
 import { CreateResourceDialog } from '@radar-web/components/shared/CreateResourceDialog'
 import type { SelectedResource } from '@radar-web/types'
 import { AddButton, CheckField, Field, KvEditor, SectionCard, TextField, updateRow } from './deploymentFields'
 import type { Kv } from './deploymentForm'
-import { kvFrom, kvIssue, kvMap, matchWorkloadService, podTemplate, workloadPodLabels } from './SetServiceAction'
+import { kvFrom, kvIssue, kvMap, matchWorkloadService, podTemplate, workloadPodLabels, workloadTrafficServices } from './SetServiceAction'
 import { useWorkloadTarget } from './workloadTarget'
 import { ALB_ANNOTATIONS, ALB_GROUPS, albDef, albMap, albRowIssue, albRowKey, splitAlbAnnotations } from './albAnnotations'
 import type { AlbAnnotationDef, AlbRow } from './albAnnotations'
 
 const MINI = 'w-full rounded-md border border-theme-border bg-theme-base px-2 py-1 text-xs text-theme-text-primary'
 const ALB_CONTROLLER = 'ingress.k8s.alibabacloud/alb'
+const CERT_MANAGER = 'cert-manager.io'
+const CERT_API = `${CERT_MANAGER}/v1`
+const LETS_ENCRYPT = 'https://acme-v02.api.letsencrypt.org/directory'
+type ChallengeType = 'http01' | 'dns01'
+interface CertCondition { type: string; status: string; observedGeneration?: number; message?: string }
+interface CertResource {
+  metadata: { name: string; uid?: string; generation?: number; deletionTimestamp?: string; ownerReferences?: { kind: string }[] }
+  status?: { conditions?: CertCondition[] }
+}
+interface Solver {
+  selector?: { dnsNames?: string[]; dnsZones?: string[]; matchLabels?: Record<string, string> }
+  http01?: { ingress?: { ingressClassName?: string; class?: string; name?: string } }
+  dns01?: Record<string, unknown>
+}
+interface CertIssuer extends CertResource { spec?: { acme?: { server?: string; solvers?: Solver[] } } }
+interface ManagedCertificate extends CertResource {
+  spec?: { dnsNames?: string[]; secretName?: string; issuerRef?: { name: string; kind?: string; group?: string } }
+}
+interface TlsSecret { metadata: { name: string }; type?: string }
+const normalizedHosts = (hosts: string[]) => [...new Set(hosts.map(host => host.trim().toLowerCase()).filter(Boolean))].sort()
+
+function readyCondition(resource: CertResource | undefined): CertCondition | undefined {
+  return resource?.status?.conditions?.find(condition => condition.type === 'Ready')
+}
+
+function certificateReady(resource: CertResource | undefined): boolean {
+  const ready = readyCondition(resource)
+  return !!resource && !resource.metadata.deletionTimestamp && ready?.status === 'True' &&
+    (ready.observedGeneration ?? 1) === (resource.metadata.generation ?? 1)
+}
+
+// 使用 apiVersion 固定的 Certificate，并按 cert-manager 的优先顺序匹配 solver。
+// 此向导不向 Certificate 附加标签，因此跳过需要标签的 solver。
+function solverForHost(issuer: CertIssuer, host: string): Solver | undefined {
+  const dnsName = host.replace(/^\*\./, '')
+  let chosen: Solver | undefined
+  let highestRank = -1
+  for (const solver of issuer.spec?.acme?.solvers ?? []) {
+    const { dnsNames = [], dnsZones = [], matchLabels } = solver.selector ?? {}
+    if (Object.keys(matchLabels ?? {}).length) continue
+    if (dnsNames.length && !dnsNames.includes(host)) continue
+    const zoneRank = dnsZones.reduce((rank, zone) => {
+      const suffix = zone.replace(/\.$/, '').toLowerCase()
+      return suffix && (dnsName === suffix || dnsName.endsWith(`.${suffix}`)) ? Math.max(rank, suffix.split('.').length) : rank
+    }, 0)
+    if (dnsZones.length && !zoneRank) continue
+    const rank = dnsNames.length ? Infinity : zoneRank
+    if (rank > highestRank) {
+      highestRank = rank
+      chosen = solver
+    }
+  }
+  return chosen
+}
+
+function issuerSupports(issuer: CertIssuer, hosts: string[], challenge: ChallengeType, ingressClass: string): boolean {
+  const ready = readyCondition(issuer)
+  if (issuer.spec?.acme?.server?.replace(/\/$/, '') !== LETS_ENCRYPT || issuer.metadata.deletionTimestamp || ready?.status !== 'True' ||
+    (ready.observedGeneration !== undefined && ready.observedGeneration !== issuer.metadata.generation)) return false
+  return hosts.every(host => {
+    const solver = solverForHost(issuer, host)
+    if (challenge === 'dns01') return !!solver?.dns01
+    const ingress = solver?.http01?.ingress
+    return !host.startsWith('*.') && !!ingress && !ingress.name && (ingress.ingressClassName ?? ingress.class) === ingressClass
+  })
+}
+
 interface IngressClassResource {
   metadata: { name: string }
   spec: { controller: string }
@@ -161,7 +229,8 @@ export function SetIngressAction({ data, namespace, name, onOpenResource }: {
   const services = useResources<any>('services', namespace, undefined, { enabled: eligible })
   const ingresses = useResources<any>('ingresses', namespace, 'networking.k8s.io', { enabled: eligible })
   const loadingRoutes = services.isLoading || ingresses.isLoading
-  const service = eligible ? matchWorkloadService(services.data ?? [], podLabels) : undefined
+  const trafficServices = workloadTrafficServices(services.data ?? [], target)
+  const service = eligible ? matchWorkloadService(trafficServices, podLabels) : undefined
   // An Ingress already routing to this workload's Service is the one to edit.
   const existing = eligible && service
     ? (ingresses.data ?? []).find((ing: any) => ing?.spec?.rules?.some((r: any) =>
@@ -192,7 +261,7 @@ export function SetIngressAction({ data, namespace, name, onOpenResource }: {
       <SetIngressDialog
         namespace={namespace}
         workloadName={target?.metadata?.name ?? name}
-        services={services.data ?? []}
+        services={trafficServices}
         service={service}
         existing={existing}
         viaRollout={viaRollout}
@@ -215,10 +284,28 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
 }) {
   const { connection } = useConnection()
   const [context] = useState(connection.context)
+  const [connectionId] = useState(connection.connectionId)
   // 列表后台刷新时不切换当前草稿的创建/更新模式。
   const [existing] = useState(initialIngress)
+  const [certificateWizard, setCertificateWizard] = useState(false)
+  const [challenge, setChallenge] = useState<ChallengeType>('http01')
+  const [issuerKey, setIssuerKey] = useState('')
+  const [certificateNameInput, setCertificateName] = useState<string>()
+  const [certificateReview, setCertificateReview] = useState<string>()
+  const [requested, setRequested] = useState<{ name: string; uid?: string }>()
+  const [unexpectedCertificate, setUnexpectedCertificate] = useState(false)
   const classes = useResources<IngressClassResource>('ingressclasses', undefined, 'networking.k8s.io', { refetchOnMount: 'always' })
-  const secrets = useResources<any>('secrets', namespace)
+  const secrets = useResources<TlsSecret>('secrets', namespace, undefined, { refetchInterval: certificateWizard ? 5000 : false })
+  const discovery = useAPIResources()
+  const certificateAPI = (name: string) => discovery.data?.some(resource => resource.group === CERT_MANAGER && resource.version === 'v1' && resource.name === name)
+  const certificatesServed = certificateAPI('certificates')
+  const issuersServed = certificateAPI('issuers')
+  const clusterIssuersServed = certificateAPI('clusterissuers')
+  const issuers = useResources<CertIssuer>('issuers', namespace, CERT_MANAGER, { enabled: certificateWizard && !!issuersServed })
+  const clusterIssuers = useResources<CertIssuer>('clusterissuers', undefined, CERT_MANAGER, { enabled: certificateWizard && !!clusterIssuersServed })
+  const certificates = useResources<ManagedCertificate>('certificates', namespace, CERT_MANAGER, {
+    enabled: certificateWizard && !!certificatesServed, refetchInterval: 5000, refetchOnMount: 'always',
+  })
   const existingAnnotations = splitAlbAnnotations(existing?.metadata?.annotations)
   const [draft, setForm] = useState<IngressForm>(() => existing ? {
     name: existing.metadata?.name ?? '',
@@ -259,7 +346,7 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
   const [manifestForm, setManifestForm] = useState<IngressForm | null>(null)
   const [editing, setEditing] = useState(false)
   const [replace, setReplace] = useState(false)
-  const contextChanged = context !== connection.context
+  const contextChanged = context !== connection.context || (!!connectionId && connectionId !== connection.connectionId)
   const albClasses = (classes.data ?? [])
     .filter((c) => c.spec?.controller === ALB_CONTROLLER && c.metadata?.name)
     .map((c) => c.metadata.name)
@@ -283,6 +370,58 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
       : 'Select an ALB IngressClass.'
   }
   const issue = classIssue ?? formIssue(form)
+  const certificateName = (certificateNameInput ?? `${form.name.trim().slice(0, 56).replace(/[-.]+$/, '')}-le-tls`).trim()
+  const domains = normalizedHosts(form.rules.map(rule => rule.host))
+  const domainIssue = !domains.length || domains.some(host => !host.includes('.') || hostIssue(host) || !/[a-z]/.test(host.split('.').at(-1) ?? ''))
+    ? 'Enter a valid public DNS domain in the Ingress rules first.'
+    : challenge === 'http01' && domains.some(host => host.startsWith('*.')) ? 'Wildcard domains require DNS-01.' : undefined
+  const issuerOptions = ([
+    ['Issuer', issuers], ['ClusterIssuer', clusterIssuers],
+  ] as const).flatMap(([kind, query]) => query.isError ? [] : (query.data ?? [])
+    .filter(issuer => !domainIssue && issuerSupports(issuer, domains, challenge, ingressClassName))
+    .map(issuer => ({ kind, name: issuer.metadata.name, key: `${kind}/${issuer.metadata.name}` })))
+  const selectedIssuer = issuerOptions.find(issuer => issuer.key === issuerKey) ?? (issuerKey ? undefined : issuerOptions.length === 1 ? issuerOptions[0] : undefined)
+  const currentCert = certificates.isError ? undefined : certificates.data?.find(cert => cert.metadata.name === certificateName)
+  const currentSecret = secrets.isError ? undefined : secrets.data?.find(secret => secret.metadata?.name === certificateName)
+  const currentRef = currentCert?.spec?.issuerRef
+  const matchingCert = currentCert && selectedIssuer && currentRef?.name === selectedIssuer.name &&
+    (currentRef.kind ?? 'Issuer') === selectedIssuer.kind && (currentRef.group ?? CERT_MANAGER) === CERT_MANAGER &&
+    currentCert.spec?.secretName === certificateName &&
+    JSON.stringify(normalizedHosts(currentCert.spec?.dnsNames ?? [])) === JSON.stringify(domains) &&
+    !currentCert.metadata.deletionTimestamp && !currentCert.metadata.ownerReferences?.some(ref => ref.kind === 'Ingress') &&
+    (requested?.name !== certificateName || !requested.uid || currentCert.metadata.uid === requested.uid)
+  const otherCertificateUsesSecret = certificates.data?.some(cert => cert.metadata.name !== certificateName && cert.spec?.secretName === certificateName)
+  const usesShim = [...kvFrom(existing?.metadata?.annotations), ...form.annotations].some(({ key, value }) =>
+    ['cert-manager.io/issuer', 'cert-manager.io/cluster-issuer', 'kubernetes.io/tls-acme'].includes(key.trim()) && value.trim() && value.trim() !== 'false')
+  const installMessage = 'Certificate API not found. Ask your administrator to install cert-manager in this cluster.'
+  const certificateIssue = discovery.isError ? 'Could not check whether the cert-manager API is available.'
+    : !discovery.data || (discovery.isFetching && !certificatesServed) ? 'Checking the cert-manager API…'
+    : !certificatesServed ? installMessage
+    : classIssue ?? (usesShim ? 'This Ingress uses cert-manager annotations. Edit that configuration separately before using this wizard.' : undefined)
+      ?? domainIssue ?? (!validateRFC1123Subdomain(certificateName).valid ? 'Enter a valid Certificate name.' : undefined)
+      ?? (certificates.isError || secrets.isError || (certificates.data && certificates.coverage?.status !== 'complete') || (secrets.data && secrets.coverage?.status !== 'complete')
+        ? 'Could not verify Certificate and Secret names in this namespace.' : undefined)
+      ?? (!certificates.data || !secrets.data ? 'Checking Certificate and Secret names…' : undefined)
+      ?? (otherCertificateUsesSecret || (currentSecret && !currentCert) ? 'This Secret name is already in use. Choose another Certificate name.' : undefined)
+      ?? (!selectedIssuer && !issuerOptions.length
+        ? ((issuersServed && issuers.isFetching) || (clusterIssuersServed && clusterIssuers.isFetching)
+          ? 'Checking Let’s Encrypt issuers…'
+          : issuers.isError || clusterIssuers.isError || issuers.coverage?.status === 'partial' || clusterIssuers.coverage?.status === 'partial'
+            ? 'No compatible issuer is visible. Ask your administrator to configure one or check your access.'
+            : 'No ready Let’s Encrypt issuer supports these domains and this challenge. Ask your administrator to configure one.') : undefined)
+      ?? (!selectedIssuer ? 'Select a Let’s Encrypt issuer.' : undefined)
+      ?? (currentCert && !matchingCert ? 'A different Certificate already uses this name. Choose another name.' : undefined)
+      ?? (currentSecret && currentSecret.type !== 'kubernetes.io/tls' ? 'The issued Secret is not a TLS Secret.' : undefined)
+  const canBindCertificate = !certificateIssue && matchingCert && certificateReady(currentCert) && !!currentSecret
+  const requestInProgress = requested?.name === certificateName || !!currentCert
+  const requestCertificate = () => {
+    if (certificateIssue || requestInProgress || !selectedIssuer) return
+    setUnexpectedCertificate(false)
+    setCertificateReview(yaml.stringify({
+      apiVersion: CERT_API, kind: 'Certificate', metadata: { name: certificateName, namespace },
+      spec: { secretName: certificateName, issuerRef: { group: CERT_MANAGER, kind: selectedIssuer.kind, name: selectedIssuer.name }, dnsNames: domains },
+    }))
+  }
 
   const generate = (from: IngressForm) => yaml.stringify(buildIngress(from, namespace))
   const review = () => {
@@ -295,6 +434,18 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
     setEditing(true)
   }
   const set = (patch: Partial<IngressForm>) => setForm((current) => ({ ...current, ...patch }))
+  const bindCertificate = () => {
+    if (!canBindCertificate) return
+    // 仅替换本次签发域名的 TLS 引用，保留原有其他域名和 Secret。
+    const tlsRows = form.tls ? form.tlsRows.flatMap(row => {
+      const hosts = row.hosts.split('\n')
+      const remaining = hosts.filter(host => !domains.includes(host.trim().toLowerCase()))
+      if (remaining.length === hosts.length) return [row]
+      return remaining.some(host => host.trim()) ? [{ ...row, hosts: remaining.join('\n') }] : []
+    }) : []
+    set({ tls: true, tlsRows: [...tlsRows, { hosts: domains.join('\n'), secret: certificateName }] })
+    setCertificateWizard(false)
+  }
   const setRule = (index: number, patch: Partial<RuleRow>) => set({ rules: updateRow(form.rules, index, patch) })
   const setPath = (ruleIndex: number, pathIndex: number, patch: Partial<PathRow>) =>
     setRule(ruleIndex, { paths: updateRow(form.rules[ruleIndex].paths, pathIndex, patch) })
@@ -337,6 +488,26 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
   }
 
   if (contextChanged) return <ActionConfirmDialog open onClose={onClose} onConfirm={() => {}} title="Set Ingress" subject={{ kind: 'Ingress', namespace, name: form.name || 'new ingress' }} context={context || undefined} effect="The Kubernetes context changed." confirmLabel="Review manifest" disabledReason="Close this dialog and start again in the current context." />
+  if (certificateReview !== undefined) return <CreateResourceDialog
+    key="certificate-review"
+    open
+    onClose={() => setCertificateReview(undefined)}
+    onBack={() => setCertificateReview(undefined)}
+    backLabel="Back to setup"
+    initialYaml={certificateReview}
+    initialMode="create"
+    lockMode
+    title="Request Let’s Encrypt certificate"
+    onCreated={(created) => {
+      if (created.kind !== 'Certificate' || (created.apiVersion && created.apiVersion !== CERT_API) || created.namespace !== namespace || created.name !== certificateName) {
+        setUnexpectedCertificate(true)
+        return
+      }
+      setRequested({ name: created.name, uid: created.uid })
+      void certificates.refetch()
+      void secrets.refetch()
+    }}
+  />
   if (replace) return <ConfirmDialog open onClose={() => setReplace(false)} onConfirm={() => { setManifest(generate(form)); setManifestForm(form); setReplace(false); setEditing(true) }} confirmDisabled={Boolean(issue)} details={issue} variant="warning" showWarning={false} title="Replace the current manifest?" message="Rebuilding uses your setup choices and discards the edited YAML." confirmLabel="Replace manifest" cancelLabel="Keep editing setup" />
   if (editing && manifest !== null) return <CreateResourceDialog
     open
@@ -353,7 +524,7 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
   return <ActionConfirmDialog
     open
     onClose={onClose}
-    onConfirm={issue ? undefined : review}
+    onConfirm={issue || certificateWizard ? undefined : review}
     title={existing ? 'Update Ingress' : 'Create Ingress'}
     subject={{ kind: 'Ingress', namespace, name: form.name.trim() || 'new ingress' }}
     context={context || undefined}
@@ -459,6 +630,52 @@ function SetIngressDialog({ namespace, workloadName, services, service, existing
         <AddButton label="Add rule" onClick={() => set({ rules: [...form.rules, { host: '', paths: [{ path: '/', pathType: 'Prefix', service: '', port: '' }] }] })} />
       </div>
       <SectionCard title="TLS configuration">
+        <button type="button" aria-expanded={certificateWizard} aria-controls="gw-ingress-certificate" className="btn-secondary rounded-md px-2.5 py-1.5 text-xs" onClick={() => {
+          if (!certificateWizard) void discovery.refetch()
+          setCertificateWizard(!certificateWizard)
+        }}>
+          {certificateWizard ? 'Back to manual TLS' : 'Request Let’s Encrypt certificate'}
+        </button>
+        {certificateWizard && <div id="gw-ingress-certificate" className="space-y-3 rounded-md border border-theme-border bg-theme-surface p-3">
+          {certificatesServed && !discovery.isError && <>
+            <p className="text-xs text-theme-text-secondary">Request first, then bind the issued Secret to this Ingress.</p>
+            <Field label="ACME challenge">
+              <select aria-label="ACME challenge" className={`${MINI} mt-1`} value={challenge} onChange={event => {
+                setChallenge(event.target.value === 'dns01' ? 'dns01' : 'http01')
+                setIssuerKey('')
+              }}>
+                <option value="http01">HTTP-01 · Public ALB</option>
+                <option value="dns01">DNS-01 · Public or private ALB</option>
+              </select>
+            </Field>
+            <p className="text-xs text-theme-text-secondary">{challenge === 'http01'
+              ? 'The domains must point to this public ALB and port 80 must reach the ACME challenge path, including at renewal.'
+              : 'Use an existing DNS-01 issuer that can update public TXT records for these domains.'}</p>
+            <Field label="Domains from Ingress rules">
+              <p className="mt-1 break-words font-mono text-xs text-theme-text-primary" data-no-translate>{domains.join(', ') || '—'}</p>
+            </Field>
+            <Field label="Let’s Encrypt issuer">
+              <select aria-label="Let’s Encrypt issuer" className={`${MINI} mt-1`} value={selectedIssuer?.key ?? ''} onChange={event => setIssuerKey(event.target.value)}>
+                <option value="">Select a Let’s Encrypt issuer</option>
+                {issuerOptions.map(issuer => <option data-no-translate key={issuer.key} value={issuer.key}>{issuer.kind} / {issuer.name}</option>)}
+              </select>
+            </Field>
+            <TextField id="gw-ingress-certificate-name" label="Certificate and Secret name" value={certificateName} onChange={setCertificateName} />
+            <p className="text-xs text-theme-text-secondary">The ALB needs an HTTPS listener to serve the certificate.</p>
+            <p className="text-xs text-theme-text-secondary">cert-manager renews the certificate, and ALB picks up the updated Secret.</p>
+          </>}
+          {certificateIssue && <p role="status" className="text-xs text-theme-text-secondary">{certificateIssue}</p>}
+          {unexpectedCertificate && <p role="status" className="text-xs text-theme-text-secondary">The submitted manifest did not create the expected Certificate.</p>}
+          {!certificateIssue && requestInProgress && <p role="status" className="text-xs text-theme-text-secondary">
+            {canBindCertificate ? 'Certificate is ready to bind.' : 'Waiting for cert-manager to issue the TLS Secret.'}
+          </p>}
+          {!certificateIssue && !canBindCertificate && readyCondition(currentCert)?.message && <p className="break-words text-xs text-theme-text-secondary" data-no-translate>{readyCondition(currentCert)?.message}</p>}
+          <div className="flex flex-wrap gap-2">
+            {!certificateIssue && !requestInProgress && <button type="button" onClick={requestCertificate} className="btn-secondary rounded-md px-2.5 py-1.5 text-xs">Review Certificate</button>}
+            {canBindCertificate && <button type="button" onClick={bindCertificate} className="btn-primary rounded-md px-2.5 py-1.5 text-xs">Use issued certificate</button>}
+            {currentCert && <button type="button" onClick={() => onOpenResource({ kind: 'certificates', group: CERT_MANAGER, namespace, name: currentCert.metadata.name })} className="btn-secondary rounded-md px-2.5 py-1.5 text-xs">Open Certificate</button>}
+          </div>
+        </div>}
         <CheckField label="Enable TLS (HTTPS)" checked={form.tls} onChange={(tls) => set({ tls, tlsRows: tls && form.tlsRows.length === 0 ? [{ hosts: '', secret: '' }] : form.tlsRows })} />
         {form.tls && (
           <div className="space-y-2">

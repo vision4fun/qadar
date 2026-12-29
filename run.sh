@@ -16,7 +16,14 @@ set -euo pipefail
 # 路径一律相对脚本自身位置（+ /bin 等），任意工作目录调用均可。
 HERE="$(dirname "$0")"
 
-PG_DSN="${PG_DSN:-postgres://radar:radar@127.0.0.1:55432/radar?sslmode=disable}"
+# PG_DSN 是本地脚本兼容别名；没有任何数据库配置时才使用本地测试库。
+if [ -z "${RADAR_TIMELINE_POSTGRES_DSN:-}" ]; then
+  if [ -n "${PG_DSN:-}" ]; then
+    export RADAR_TIMELINE_POSTGRES_DSN="$PG_DSN"
+  elif [ -z "${RADAR_POSTGRES_HOST:-}${RADAR_POSTGRES_PORT:-}${RADAR_POSTGRES_USER:-}${RADAR_POSTGRES_PASSWORD:-}${RADAR_POSTGRES_DATABASE:-}${RADAR_POSTGRES_SSLMODE:-}" ]; then
+    export RADAR_TIMELINE_POSTGRES_DSN='postgres://radar:radar@127.0.0.1:55432/radar?sslmode=disable'
+  fi
+fi
 OIDC_ISSUER="${OIDC_ISSUER:-http://localhost:5556/dex}"
 OIDC_CLIENT_ID="${OIDC_CLIENT_ID:-radar}"
 OIDC_CLIENT_SECRET="${OIDC_CLIENT_SECRET:-radar-secret}"
@@ -59,7 +66,6 @@ fi
 exec "$GW_BIN" \
   --port "$PORT" \
   --public-url "$PUBLIC_URL" \
-  --postgres-dsn "$PG_DSN" \
   --radar-bin "$RADAR_BIN" \
   "${AUTH_ARGS[@]}" \
   "$@"

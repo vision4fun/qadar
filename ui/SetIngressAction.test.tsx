@@ -15,8 +15,21 @@ const state = vi.hoisted(() => ({
   classReadError: false,
   classFetching: false,
   classCoverage: 'complete' as 'complete' | 'partial',
+  discovery: [] as Array<{ group: string; name: string; version: string }> | undefined,
+  discoveryError: false,
+  discoveryFetching: false,
+  certs: [] as any[],
+  issuers: [] as any[],
+  clusterIssuers: [] as any[],
+  clusterIssuerError: false,
+  secrets: [] as any[],
 }))
 const editor: { props: any } = { props: null }
+vi.mock('@radar-web/api/apiResources', () => ({
+  useAPIResources: () => ({
+    data: state.discovery, isError: state.discoveryError, isFetching: state.discoveryFetching, refetch: vi.fn(),
+  }),
+}))
 vi.mock('@radar-web/api/client', () => ({
   useResources: (kind: string) => kind === 'ingressclasses' ? {
     data: state.classes,
@@ -27,9 +40,14 @@ vi.mock('@radar-web/api/client', () => ({
     data: kind === 'services' ? state.services
       : kind === 'ingresses' ? state.ingresses
         : kind === 'deployments' ? state.deployments
-          : [{ metadata: { name: 'app-tls' } }],
+          : kind === 'certificates' ? state.certs
+            : kind === 'issuers' ? state.issuers
+              : kind === 'clusterissuers' ? state.clusterIssuers
+                : kind === 'secrets' ? state.secrets : [],
     isLoading: (kind === 'services' && state.services === undefined) || (kind === 'ingresses' && state.ingresses === undefined),
-    isError: false,
+    isError: kind === 'clusterissuers' && state.clusterIssuerError,
+    coverage: { status: 'complete' },
+    refetch: vi.fn(),
   },
 }))
 vi.mock('@radar-web/context/ConnectionContext', () => ({
@@ -76,6 +94,14 @@ beforeEach(() => {
   state.classReadError = false
   state.classFetching = false
   state.classCoverage = 'complete'
+  state.discovery = ['certificates', 'issuers', 'clusterissuers'].map(name => ({ group: 'cert-manager.io', name, version: 'v1' }))
+  state.discoveryError = false
+  state.discoveryFetching = false
+  state.certs = []
+  state.issuers = []
+  state.clusterIssuers = []
+  state.clusterIssuerError = false
+  state.secrets = [{ metadata: { name: 'app-tls' }, type: 'kubernetes.io/tls' }]
   opened = []
   container = document.createElement('div')
   document.body.appendChild(container)
@@ -529,5 +555,153 @@ describe('SetIngressAction', () => {
     await act(async () => editor.props.onCreated({ kind: 'Ingress', namespace: 'prod', name: 'nginx-ingress', created: true }))
     expect(opened).toEqual([{ kind: 'ingresses', namespace: 'prod', name: 'nginx-ingress', group: 'networking.k8s.io' }])
     expect(document.body.textContent).not.toContain('TLS configuration')
+  })
+})
+
+const production = 'https://acme-v02.api.letsencrypt.org/directory'
+const readyIssuer = (name: string, solvers: object[], server = production) => ({
+  metadata: { name, generation: 1 },
+  spec: { acme: { server, solvers } },
+  status: { conditions: [{ type: 'Ready', status: 'True', observedGeneration: 1 }] },
+})
+const publicSolver = { http01: { ingress: { ingressClassName: 'alb' } } }
+const dnsSolver = { selector: { dnsZones: ['example.com'] }, dns01: { webhook: { solverName: 'alidns' } } }
+
+async function startCertificate(host = 'app.example.com') {
+  await openDialog()
+  await type('gw-set-ingress-host-1', host)
+  await click('Request Let’s Encrypt certificate')
+}
+
+const issuerChoices = () => [...(ariaControl('Let’s Encrypt issuer') as HTMLSelectElement).options].map(option => option.value)
+
+describe('Let’s Encrypt in Set Ingress', () => {
+  it('keeps manual TLS available when the Certificate API is missing, and does not offer to install it', async () => {
+    state.discovery = []
+    await startCertificate()
+    expect(document.body.textContent).toContain('Ask your administrator to install cert-manager in this cluster.')
+    expect(button('Review Certificate')).toBeUndefined()
+    expect(button('Review manifest')).toBeUndefined()
+    await click('Back to manual TLS')
+    expect(button('Review manifest')).toBeTruthy()
+  })
+
+  it('does not mistake pending or failed discovery for a missing installation', async () => {
+    state.discovery = []
+    state.discoveryFetching = true
+    await startCertificate()
+    expect(document.body.textContent).toContain('Checking the cert-manager API…')
+    state.discoveryFetching = false
+    state.discoveryError = true
+    await render()
+    expect(document.body.textContent).toContain('Could not check whether the cert-manager API is available.')
+    expect(document.body.textContent).not.toContain('install cert-manager')
+  })
+
+  it('issues a standalone HTTP-01 Certificate and binds only after the matching Certificate and TLS Secret are ready', async () => {
+    state.clusterIssuers = [readyIssuer('letsencrypt-public', [publicSolver])]
+    await startCertificate()
+    expect(document.body.textContent).toContain('including at renewal')
+    expect(button('Review manifest')).toBeUndefined()
+    await click('Review Certificate')
+    expect(editor.props).toMatchObject({ initialMode: 'create', lockMode: true })
+    const cert = yaml.parse(editor.props.initialYaml)
+    expect(cert).toEqual({
+      apiVersion: 'cert-manager.io/v1', kind: 'Certificate', metadata: { name: 'nginx-ingress-le-tls', namespace: 'prod' },
+      spec: {
+        dnsNames: ['app.example.com'], secretName: 'nginx-ingress-le-tls',
+        issuerRef: { group: 'cert-manager.io', kind: 'ClusterIssuer', name: 'letsencrypt-public' },
+      },
+    })
+    await act(async () => {
+      editor.props.onClose()
+      editor.props.onCreated({ ...cert.metadata, kind: 'Certificate', apiVersion: cert.apiVersion, uid: 'uid-created', created: true })
+    })
+    expect(button('Review Certificate')).toBeUndefined()
+    expect(button('Use issued certificate')).toBeUndefined()
+    state.certs = [{ ...cert, metadata: { ...cert.metadata, uid: 'uid-created', generation: 2 }, status: {
+      conditions: [{ type: 'Ready', status: 'True', observedGeneration: 1 }],
+    } }]
+    state.secrets.push({ metadata: { name: cert.spec.secretName }, type: 'kubernetes.io/tls' })
+    await render()
+    expect(button('Use issued certificate')).toBeUndefined()
+    state.certs[0].status.conditions[0].observedGeneration = 2
+    await render()
+    await click('Use issued certificate')
+    expect(opened).toEqual([])
+    await click('Review manifest')
+    const ingress = yaml.parse(editor.props.initialYaml)
+    expect(ingress.kind).toBe('Ingress')
+    expect(ingress.spec.tls).toEqual([{ hosts: ['app.example.com'], secretName: 'nginx-ingress-le-tls' }])
+    expect(ingress.metadata.annotations).toBeUndefined()
+  })
+
+  it('supports private ALB DNS-01 through a namespaced issuer even when ClusterIssuer access is denied', async () => {
+    state.classes = [albClass('private-gateway')]
+    state.clusterIssuerError = true
+    state.issuers = [readyIssuer('letsencrypt-private', [dnsSolver])]
+    await startCertificate('*.example.com')
+    expect(document.body.textContent).toContain('Wildcard domains require DNS-01.')
+    expect(button('Review Certificate')).toBeUndefined()
+    await setAria('ACME challenge', 'dns01')
+    expect(issuerChoices()).toEqual(['', 'Issuer/letsencrypt-private'])
+    await click('Review Certificate')
+    expect(yaml.parse(editor.props.initialYaml).spec).toEqual({
+      dnsNames: ['*.example.com'], secretName: 'nginx-ingress-le-tls',
+      issuerRef: { group: 'cert-manager.io', kind: 'Issuer', name: 'letsencrypt-private' },
+    })
+  })
+
+  it('excludes staging, wrong ALB classes and other challenges selected by a more specific solver', async () => {
+    state.clusterIssuers = [
+      readyIssuer('staging', [publicSolver], 'https://acme-staging-v02.api.letsencrypt.org/directory'),
+      readyIssuer('other-class', [{ http01: { ingress: { ingressClassName: 'dev-alb' } } }]),
+      readyIssuer('specific-dns', [publicSolver, { ...dnsSolver, selector: { dnsNames: ['app.example.com'] } }]),
+      readyIssuer('public', [publicSolver]),
+    ]
+    await startCertificate()
+    expect(issuerChoices()).toEqual(['', 'ClusterIssuer/public'])
+    await setAria('ACME challenge', 'dns01')
+    expect(issuerChoices()).toEqual(['', 'ClusterIssuer/specific-dns'])
+  })
+
+  it('resumes a ready Certificate and preserves TLS references for unrelated hosts', async () => {
+    const name = 'nginx-ingress-le-tls'
+    state.ingresses = [{
+      metadata: { name: 'nginx-ingress', namespace: 'prod' },
+      spec: {
+        ingressClassName: 'alb',
+        rules: [{ host: 'app.example.com', http: { paths: [{ path: '/', pathType: 'Prefix', backend: { service: { name: 'nginx-svc', port: { number: 80 } } } }] } }],
+        tls: [{ hosts: ['app.example.com', 'other.example.com'], secretName: 'app-tls' }],
+      },
+    }]
+    state.clusterIssuers = [readyIssuer('letsencrypt-public', [publicSolver])]
+    state.certs = [{
+      metadata: { name, generation: 1 },
+      spec: { dnsNames: ['app.example.com'], secretName: name, issuerRef: { kind: 'ClusterIssuer', name: 'letsencrypt-public' } },
+      status: { conditions: [{ type: 'Ready', status: 'True', observedGeneration: 1 }] },
+    }]
+    await startCertificate()
+    expect(button('Review Certificate')).toBeUndefined()
+    expect(button('Use issued certificate')).toBeUndefined()
+    state.secrets.push({ metadata: { name }, type: 'kubernetes.io/tls' })
+    await render()
+    await click('Use issued certificate')
+    await click('Review manifest')
+    expect(editor.props.initialMode).toBe('apply')
+    expect(yaml.parse(editor.props.initialYaml).spec.tls).toEqual([
+      { hosts: ['other.example.com'], secretName: 'app-tls' },
+      { hosts: ['app.example.com'], secretName: name },
+    ])
+  })
+
+  it('does not request a Certificate into a pre-existing Secret', async () => {
+    state.clusterIssuers = [readyIssuer('letsencrypt-public', [publicSolver])]
+    state.secrets.push({ metadata: { name: 'nginx-ingress-le-tls' }, type: 'kubernetes.io/tls' })
+    await startCertificate()
+    expect(document.body.textContent).toContain('This Secret name is already in use.')
+    expect(button('Review Certificate')).toBeUndefined()
+    await type('gw-ingress-certificate-name', 'different-certificate')
+    expect(button('Review Certificate')).toBeTruthy()
   })
 })

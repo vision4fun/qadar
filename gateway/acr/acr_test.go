@@ -480,6 +480,60 @@ func TestAcrPickerUnconfigured(t *testing.T) {
 	}
 }
 
+func TestAcrGlobalCredentials(t *testing.T) {
+	const inherited = `{"region":"cn-hangzhou","instanceId":"cri-inherited"}`
+	const local = `{"region":"cn-hangzhou","instanceId":"cri-local","accessKeyId":"local-key","accessKeySecret":"local-secret"}`
+	global := aliyunCredentials{AccessKeyID: "startup-key", AccessKeySecret: "startup-secret"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("InstanceId") == "cri-local" {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"Code": "NoPrivilege", "Message": r.Header.Get("Authorization")})
+			return
+		}
+		_, _ = w.Write([]byte(`{"IsSuccess":true,"Namespaces":[]}`))
+	}))
+	defer srv.Close()
+	g, repo := acrTestGateway(t, srv)
+	g.sup.cfg.aliyun = global
+	_ = repo.AddAdmin("alice@example.com")
+	factory := g.acrClientFor
+	var used []acrConfig
+	g.acrClientFor = func(cfg acrConfig) *acrClient {
+		used = append(used, cfg)
+		return factory(cfg)
+	}
+	call := func(method, path, body string, code int) string {
+		t.Helper()
+		r := doJSON(g, sessionRequestWithBody(method, path, body))
+		if r.Code != code {
+			t.Fatalf("%s %s: %d %s", method, path, r.Code, r.Body)
+		}
+		return r.Body.String()
+	}
+	call(http.MethodPost, "/api/acr/test", inherited, http.StatusOK)
+	stored, _ := repo.GetACRConfig()
+	if stored.InstanceID != "cri-test" || stored.AccessKeyID != "ak-id" {
+		t.Fatal("probe changed the saved override")
+	}
+	view := call(http.MethodPut, "/api/acr/config", inherited, http.StatusOK)
+	if !strings.Contains(view, `"configured":true`) || !strings.Contains(view, `"globalAvailable":true`) || strings.Contains(view, global.AccessKeyID) || strings.Contains(view, global.AccessKeySecret) {
+		t.Fatal("inheritance view is incorrect or exposes the startup credentials")
+	}
+	stored, _ = repo.GetACRConfig()
+	if stored.InstanceID != "cri-inherited" || stored.AccessKeyID != "" || stored.AccessKeySecret != "" {
+		t.Fatal("startup credentials were persisted or the target was lost")
+	}
+	call(http.MethodPost, "/api/acr/test", "", http.StatusOK)
+	call(http.MethodPost, "/api/acr/test", `{"region":"cn-hangzhou","instanceId":"cri-inherited","accessKeyId":"startup-key"}`, http.StatusBadRequest)
+	if body := call(http.MethodPost, "/api/acr/test", local, http.StatusBadGateway); !strings.Contains(body, "NoPrivilege") || strings.Contains(body, "local-key") || strings.Contains(body, "Signature=") {
+		t.Fatal("upstream error was not safely redacted")
+	}
+	if len(used) != 3 || used[0].AccessKeyID != global.AccessKeyID || used[0].AccessKeySecret != global.AccessKeySecret ||
+		used[1].AccessKeyID != global.AccessKeyID || used[2].AccessKeyID != "local-key" || used[2].AccessKeySecret != "local-secret" {
+		t.Fatal("probe used the wrong credential or retried with the startup credential")
+	}
+}
+
 func TestAcrTestEndpoint(t *testing.T) {
 	var hits atomic.Int64
 	srv := stubAcr(t, &hits)

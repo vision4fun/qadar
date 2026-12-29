@@ -29,6 +29,7 @@ import (
 //	GET/POST   /api/users/<user>/namespaces                      → direct grants
 //	DELETE     /api/users/<user>/namespaces/<cluster>/<ns>
 //	GET        /api/users                                        → user overview (admin flag + effective grants)
+//	DELETE     /api/users/<user>                                 → delete local Radar account
 //	GET        /api/me/grants[?cluster=<c>]                       → own effective grants
 //
 // Everything except /api/me/grants requires a super admin (authorizedWrite,
@@ -63,7 +64,7 @@ func (g *gateway) serveGrantsAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		g.handleListUsers(w, r)
 	case strings.HasPrefix(path, "/api/users/"):
-		g.serveUserGrantsAPI(w, r, strings.TrimPrefix(path, "/api/users/"))
+		g.serveUserGrantsAPI(w, r, strings.TrimPrefix(r.URL.EscapedPath(), "/api/users/"))
 	default:
 		http.NotFound(w, r)
 	}
@@ -193,7 +194,8 @@ func (g *gateway) handleListProjects(w http.ResponseWriter, r *http.Request, clu
 }
 
 func (g *gateway) handleCreateProject(w http.ResponseWriter, r *http.Request, cluster string) {
-	if !g.authorizedWrite(w, r) {
+	actor := g.authorizedAdmin(w, r)
+	if actor == "" {
 		return
 	}
 	var req struct {
@@ -251,7 +253,7 @@ func (g *gateway) handleCreateProject(w http.ResponseWriter, r *http.Request, cl
 		created, err := g.sup.ensureNamespace(rec, name)
 		if err != nil {
 			result = "error: " + err.Error()
-			log.Printf("[multicluster] auto-namespace for project %s on %s: %v", name, cluster, err)
+			log.Printf("[multicluster] auto-namespace for project %s on %s: %v user=%q", name, cluster, err, actor)
 		} else if created {
 			result = "created"
 		}
@@ -522,9 +524,26 @@ func (g *gateway) handleListUsers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"users": out})
 }
 
+func (g *gateway) handleDeleteUser(w http.ResponseWriter, r *http.Request, username string) {
+	actor := g.authorizedAdmin(w, r)
+	if actor == "" {
+		return
+	}
+	if err := g.sup.repo.DeleteUser(actor, username); err != nil {
+		if errors.Is(err, errDeleteSelf) || errors.Is(err, errLastAdmin) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		grantStoreError(w, err, "user", username)
+		return
+	}
+	g.sup.requestRBACReconcile()
+	writeJSON(w, http.StatusOK, map[string]string{"removed": username})
+}
+
 // --- direct user grants ---------------------------------------------------
 
-// serveUserGrantsAPI dispatches /api/users/<user>/namespaces[/<cluster>/<ns>].
+// serveUserGrantsAPI 处理单用户删除和直接授权子路由。
 func (g *gateway) serveUserGrantsAPI(w http.ResponseWriter, r *http.Request, rest string) {
 	segs := strings.Split(rest, "/")
 	user, err := url.PathUnescape(segs[0])
@@ -533,6 +552,8 @@ func (g *gateway) serveUserGrantsAPI(w http.ResponseWriter, r *http.Request, res
 		return
 	}
 	switch {
+	case len(segs) == 1 && r.Method == http.MethodDelete:
+		g.handleDeleteUser(w, r, user)
 	case len(segs) == 2 && segs[1] == "namespaces":
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:

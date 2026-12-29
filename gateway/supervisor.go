@@ -40,9 +40,10 @@ type child struct {
 	context     string // resolved kubeconfig context (timeline cluster_context)
 	cmdArgs     []string
 
-	kubeconfig       string // stored kubeconfig content, immutable after spawn
-	prometheusURL    string // manual metrics endpoint, "" = auto-discovery
-	prometheusHeader string // Authorization value, injected via env (never args)
+	kubeconfig            string // stored kubeconfig content, immutable after spawn
+	prometheusURL         string // manual metrics endpoint, "" = auto-discovery
+	prometheusHeader      string // Authorization value, injected via env (never args)
+	prometheusUseGlobalAK bool
 
 	// Operator trust assertions about the metrics backend (config.go);
 	// launch configuration, immutable after spawn like the fields above.
@@ -392,7 +393,7 @@ func (s *supervisor) addCluster(ctx context.Context, rec ClusterRecord, params .
 	if err := validateCluster(rec.Name, rec.Kubeconfig, rec.Context); err != nil {
 		return err
 	}
-	if err := validatePrometheus(rec.PrometheusURL, rec.PrometheusHeader); err != nil {
+	if err := s.cfg.validatePrometheusConnection(rec); err != nil {
 		return err
 	}
 	if err := validatePrometheusScope(rec.PrometheusSingleCluster, rec.PrometheusClusterLabel); err != nil {
@@ -453,7 +454,7 @@ func (s *supervisor) updateCluster(rec ClusterRecord) error {
 	if strings.TrimSpace(rec.Kubeconfig) == "" {
 		return fmt.Errorf("kubeconfig is required")
 	}
-	if err := validatePrometheus(rec.PrometheusURL, rec.PrometheusHeader); err != nil {
+	if err := s.cfg.validatePrometheusConnection(rec); err != nil {
 		return err
 	}
 	if err := validatePrometheusScope(rec.PrometheusSingleCluster, rec.PrometheusClusterLabel); err != nil {
@@ -493,13 +494,15 @@ func (s *supervisor) updateCluster(rec ClusterRecord) error {
 	// invalidates them (the child clears its own scope the same way), so
 	// they never silently carry over to a different store. Re-asserting is
 	// a follow-up update against the now-current backend.
-	if rec.PrometheusURL != c.prometheusURL || rec.PrometheusHeader != c.prometheusHeader {
+	promChanged := rec.PrometheusURL != c.prometheusURL || rec.PrometheusUseGlobalAK != c.prometheusUseGlobalAK ||
+		s.cfg.prometheusAuthorization(rec) != c.prometheusHeader
+	if promChanged {
 		rec.PrometheusSingleCluster, rec.PrometheusClusterLabel = false, ""
 	}
 	if err := s.repo.UpdateCluster(rec); err != nil {
 		return err
 	}
-	if contextName == c.context && !kubeconfigChanged && rec.PrometheusURL == c.prometheusURL && rec.PrometheusHeader == c.prometheusHeader &&
+	if contextName == c.context && !kubeconfigChanged && !promChanged &&
 		rec.PrometheusSingleCluster == c.prometheusSingleCluster && rec.PrometheusClusterLabel == c.prometheusClusterLabel {
 		c.mu.Lock()
 		c.production = rec.Production
@@ -697,11 +700,15 @@ func (s *supervisor) spawn(rec ClusterRecord, keepPort int) error {
 		// timeline store creates and owns its radar_timeline_* relations.
 		args = append(args, "--timeline-storage=postgres")
 	}
+	promHeader := s.cfg.prometheusAuthorization(rec)
+	if rec.PrometheusUseGlobalAK && promHeader == "" {
+		log.Printf("[multicluster] cluster %s: global Aliyun AccessKey not available for the configured Prometheus endpoint", rec.Name)
+	}
 	if rec.PrometheusURL != "" {
 		// Manual metrics endpoint: skips the child's auto-discovery. The
 		// auth header rides an env var (runOnce), never the command line.
 		args = append(args, "--prometheus-url="+rec.PrometheusURL)
-		if rec.PrometheusHeader != "" {
+		if promHeader != "" {
 			args = append(args, "--prometheus-header-from-env=Authorization=RADAR_MC_PROMETHEUS_AUTH")
 		}
 	}
@@ -742,7 +749,8 @@ func (s *supervisor) spawn(rec ClusterRecord, keepPort int) error {
 		name:        rec.Name, port: port, base: base, dir: dir, context: contextName,
 		kubeconfig:              rec.Kubeconfig,
 		prometheusURL:           rec.PrometheusURL,
-		prometheusHeader:        rec.PrometheusHeader,
+		prometheusHeader:        promHeader,
+		prometheusUseGlobalAK:   rec.PrometheusUseGlobalAK,
 		prometheusSingleCluster: rec.PrometheusSingleCluster,
 		prometheusClusterLabel:  rec.PrometheusClusterLabel,
 		childParams:             storedParams,
@@ -856,11 +864,23 @@ func (s *supervisor) supervise(ctx context.Context, c *child) {
 // ~/.radar (settings, helm caches, MCP port files) separate — siblings never
 // share writable state. The timeline DSN rides the same env Radar itself reads.
 func (s *supervisor) childEnv(c *child) []string {
-	env := append(os.Environ(), "HOME="+filepath.Join(c.dir, "home"))
+	env := os.Environ()
+	filtered := env[:0]
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		// 数据库原始配置与阿里云全局凭据仅供网关读取；子进程只收到自己的 Timeline DSN 和 Prometheus 请求头。
+		if strings.EqualFold(key, aliyunAccessKeyIDEnv) || strings.EqualFold(key, aliyunAccessKeySecretEnv) ||
+			strings.EqualFold(key, "RADAR_MC_PROMETHEUS_AUTH") || strings.EqualFold(key, postgresDSNEnv) ||
+			strings.HasPrefix(strings.ToUpper(key), postgresEnvPrefix) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	env = append(filtered, "HOME="+filepath.Join(c.dir, "home"))
 	config, cache := c.helmRepoPaths()
 	env = append(env, "HELM_REPOSITORY_CONFIG="+config, "HELM_REPOSITORY_CACHE="+cache)
 	if c.timelineDSN != "" {
-		env = append(env, "RADAR_TIMELINE_POSTGRES_DSN="+c.timelineDSN)
+		env = append(env, postgresDSNEnv+"="+c.timelineDSN)
 	}
 	if c.prometheusHeader != "" {
 		// Credentials stay out of argv (ps-visible); Radar resolves the
@@ -1000,7 +1020,8 @@ func (s *supervisor) managementStatus() ([]map[string]any, error) {
 			"name": rec.Name, "ready": false, "context": rec.Context,
 			"removing": rec.Removing, "unavailable": true,
 			"prometheusUrl":           rec.PrometheusURL,
-			"prometheusAuth":          rec.PrometheusHeader != "",
+			"prometheusAuth":          s.cfg.prometheusAuthorization(rec) != "",
+			"prometheusUseGlobalAK":   rec.PrometheusUseGlobalAK,
 			"prometheusSingleCluster": rec.PrometheusSingleCluster,
 			"prometheusClusterLabel":  rec.PrometheusClusterLabel,
 			"production":              rec.Production,

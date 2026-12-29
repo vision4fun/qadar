@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -398,6 +399,60 @@ func (s *pgStore) GrantsFingerprint() (string, error) {
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:]), nil
+}
+
+var errDeleteSelf = errors.New("cannot delete your own account")
+
+func (s *pgStore) DeleteUser(actor, username string) error {
+	if actor == username {
+		return errDeleteSelf
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// 先移除身份行，再清理登录回调可能写入的成员关系。
+	var removed string
+	userErr := tx.QueryRow(`DELETE FROM radar_mc_users WHERE username = $1 RETURNING username`, username).Scan(&removed)
+	if userErr != nil && !errors.Is(userErr, sql.ErrNoRows) {
+		return userErr
+	}
+	adminErr := removeAdminTx(tx, username)
+	if adminErr != nil && !errors.Is(adminErr, sql.ErrNoRows) {
+		return adminErr
+	}
+	found := userErr == nil || adminErr == nil
+	for _, statement := range []string{
+		`DELETE FROM radar_mc_project_members WHERE username = $1`,
+		`DELETE FROM radar_mc_user_namespaces WHERE username = $1`,
+		`DELETE FROM radar_mc_tokens WHERE username = $1`,
+	} {
+		result, err := tx.Exec(statement, username)
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		found = found || count > 0
+	}
+	if !found {
+		return sql.ErrNoRows
+	}
+	// 取消尚未审批的请求，保留历史记录。
+	for _, statement := range []string{
+		`UPDATE radar_mc_apply_requests SET status = 'cancelled', reviewer = $2, reviewed_at = now()
+		 WHERE requester = $1 AND status = 'pending'`,
+		`UPDATE radar_mc_quota_requests SET status = 'cancelled', reviewer = $2, reviewed_at = now()
+		 WHERE requester = $1 AND status = 'pending'`,
+	} {
+		if _, err := tx.Exec(statement, username, actor); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // RecordLogin 在同一事务更新权威身份与自动成员关系。用户行串行化同一账号的

@@ -3,7 +3,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import yaml from 'yaml'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { SetServiceAction } from './SetServiceAction'
+import { SetServiceAction, workloadTrafficServices } from './SetServiceAction'
 
 vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
 
@@ -132,6 +132,23 @@ describe('SetServiceAction', () => {
     root = createRoot(container)
     await render()
     expect(container.querySelector('[aria-label="Set Service"]')).toBeTruthy()
+  })
+
+  it('creates a separate traffic Service instead of editing the StatefulSet governing Service', async () => {
+    const sts = { ...workload, apiVersion: 'apps/v1', kind: 'StatefulSet', spec: { ...workload.spec, serviceName: 'nginx-svc' } }
+    const dns = { metadata: { name: 'nginx-svc' }, spec: { clusterIP: 'None', selector: { app: 'nginx' } } }
+    state.services = [dns]
+    await openDialog(sts)
+    expect(nameInput().value).toBe('nginx-traffic')
+    await typeName('nginx-svc')
+    expect(button('Review manifest')).toBeUndefined()
+    await typeName('nginx-traffic')
+    await click('Review manifest')
+    expect(editor.props.initialMode).toBe('create')
+    expect(yaml.parse(editor.props.initialYaml)).toMatchObject({ metadata: { name: 'nginx-traffic' }, spec: { type: 'ClusterIP', selector: { app: 'nginx' } } })
+    expect(workloadTrafficServices([dns], sts)).toEqual([])
+    const dnsWithPort = { ...dns, spec: { ...dns.spec, ports: [{ port: 80 }] } }
+    expect(workloadTrafficServices([dnsWithPort], sts)).toEqual([dnsWithPort])
   })
 
   it('resolves workloadRef Rollouts to the referenced Deployment', async () => {
