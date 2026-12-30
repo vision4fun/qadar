@@ -162,6 +162,7 @@ func TestAssignedTopNodes(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: item.name, Namespace: "other"},
 			Spec: corev1.PodSpec{NodeName: item.node, Containers: []corev1.Container{{Name: "c", Resources: corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1500m"), corev1.ResourceMemory: resource.MustParse("256Mi")},
+				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
 			}}}},
 			Status: corev1.PodStatus{Phase: item.phase},
 		}
@@ -198,8 +199,27 @@ func TestAssignedTopNodes(t *testing.T) {
 		}
 		return result.Nodes[0]
 	}
+	checkLimits := func(t *testing.T, row assignedTopNode, certainty capacityapi.Certainty) {
+		t.Helper()
+		if certainty == capacityapi.CertaintyUnknown {
+			if row.CPULimit != nil || row.MemoryLimit != nil || row.CPUUnlimitedPods != nil || row.MemoryUnlimitedPods != nil {
+				t.Fatalf("未知 Pod 限额不应补零：%+v", row)
+			}
+		} else if row.CPULimit == nil || *row.CPULimit != 2_000_000_000 || row.MemoryLimit == nil || *row.MemoryLimit != 0 ||
+			row.CPUUnlimitedPods == nil || *row.CPUUnlimitedPods != 0 || row.MemoryUnlimitedPods == nil || *row.MemoryUnlimitedPods != 1 {
+			t.Fatalf("节点列表限额错误：%+v", row)
+		}
+	}
 	t.Run("整机 requests、Pod 数和实时采样彼此独立", func(t *testing.T) {
 		row := getOne(t, capacityapi.CertaintyExact)
+		checkLimits(t, row, capacityapi.CertaintyExact)
+		rec := doJSON(gw, sessionRequestAs(http.MethodGet, "/c/alpha/api/nodes/node-a/allocated", user, ""))
+		var detail server.NodeAllocatedResponse
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "foreign-workload") ||
+			json.Unmarshal(rec.Body.Bytes(), &detail) != nil || detail.Certainty != capacityapi.CertaintyExact ||
+			detail.Limits == nil || (*detail.Limits)["cpu"] != "2" || detail.UnlimitedPods["memory"] != 1 || len(detail.UnlimitedPods) != 2 {
+			t.Fatalf("节点详情限额错误：%d %s", rec.Code, rec.Body)
+		}
 		if row.PodCount == nil || *row.PodCount != 1 || row.CPURequest == nil || *row.CPURequest != 1_500_000_000 ||
 			row.MemoryRequest == nil || *row.MemoryRequest != 256<<20 || row.CPU != 253 || row.Memory != 512<<20 ||
 			row.CPUAllocatable != 8_000_000_000 || row.MemoryAllocatable != 8<<30 || !row.ObservedAt.Equal(now) {
@@ -227,11 +247,13 @@ func TestAssignedTopNodes(t *testing.T) {
 			return true, nil, errors.New("Pod list unavailable")
 		})
 		row := getOne(t, capacityapi.CertaintyUnknown)
+		checkLimits(t, row, capacityapi.CertaintyUnknown)
 		if row.PodCount != nil || row.CPURequest != nil || row.MemoryRequest != nil || row.CPU != 253 {
 			t.Fatalf("未知 Pod 汇总不应补零：%+v", row)
 		}
 		partial = true
 		row = getOne(t, capacityapi.CertaintyLowerBound)
+		checkLimits(t, row, capacityapi.CertaintyLowerBound)
 		if row.PodCount == nil || *row.PodCount != 1 || row.CPURequest == nil || *row.CPURequest != 1_500_000_000 {
 			t.Fatalf("已有数据应该作为下界：%+v", row)
 		}

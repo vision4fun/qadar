@@ -75,8 +75,8 @@ func TestACKAgentSettings(t *testing.T) {
 		}
 		return res.Body.String()
 	}
-	const original = `{"region":"cn-hangzhou","clusterId":"fixture-alpha","accessKeyId":"key-fixture-a","accessKeySecret":"fixture-secret-a"}`
-	const updated = `{"region":"cn-beijing","clusterId":"fixture-updated","accessKeyId":"key-fixture-a","language":"en","timeoutSeconds":60}`
+	const original = `{"clusterId":"fixture-alpha","accessKeyId":"key-fixture-a","accessKeySecret":"fixture-secret-a"}`
+	const updated = `{"region":"cn-beijing","clusterId":"fixture-updated","accessKeyId":"key-fixture-a","language":"en","timeoutSeconds":300,"mode":"agent"}`
 	const newKeyNoSecret = `{"region":"cn-hangzhou","clusterId":"fixture-alpha","accessKeyId":"key-fixture-b"}`
 	const newKey = `{"region":"cn-hangzhou","clusterId":"fixture-alpha","accessKeyId":"key-fixture-b","accessKeySecret":"fixture-secret-b"}`
 
@@ -101,7 +101,15 @@ func TestACKAgentSettings(t *testing.T) {
 	}
 	call(http.MethodPost, testPath+"missing", admin, original, http.StatusNotFound)
 	call(http.MethodPost, testPath+"alpha", admin, `{ "endpoint": "https://example.com" }`, http.StatusBadRequest)
+	invalidMode := strings.Replace(updated, `"mode":"agent"`, `"mode":"AGENT"`, 1)
+	call(http.MethodPost, testPath+"alpha", admin, invalidMode, http.StatusBadRequest)
+	call(http.MethodPut, configPath+"alpha", admin, invalidMode, http.StatusBadRequest)
 	call(http.MethodPost, testPath+"alpha", admin, newKeyNoSecret, http.StatusBadRequest)
+	invalidTimeout := strings.TrimSuffix(original, "}") + `,"timeoutSeconds":301}`
+	call(http.MethodPost, testPath+"alpha", admin, invalidTimeout, http.StatusBadRequest)
+	if got := call(http.MethodPut, configPath+"alpha", admin, invalidTimeout, http.StatusBadRequest); !strings.Contains(got, "Timeout must be between 10 and 300 seconds.") {
+		t.Fatalf("unexpected timeout validation message: %s", got)
+	}
 	if hits != 0 {
 		t.Fatalf("rejected requests reached the cloud %d times", hits)
 	}
@@ -109,7 +117,7 @@ func TestACKAgentSettings(t *testing.T) {
 	if got := call(http.MethodGet, configPath+"alpha", admin, "", http.StatusOK); !strings.Contains(got, `"configured":false`) {
 		t.Fatalf("first test saved settings: %s", got)
 	}
-	if got := call(http.MethodPut, configPath+"alpha", admin, original, http.StatusOK); !strings.Contains(got, `"configured":true`) || !strings.Contains(got, `"timeoutSeconds":45`) {
+	if got := call(http.MethodPut, configPath+"alpha", admin, original, http.StatusOK); !strings.Contains(got, `"configured":true`) || !strings.Contains(got, `"timeoutSeconds":45`) || !strings.Contains(got, `"region":"cn-hangzhou"`) || !strings.Contains(got, `"mode":"chat"`) {
 		t.Fatalf("save response missing defaults: %s", got)
 	}
 	wantAK, wantSecret = "key-fixture-b", "fixture-secret-b"
@@ -118,13 +126,18 @@ func TestACKAgentSettings(t *testing.T) {
 	call(http.MethodPut, configPath+"alpha", admin, newKeyNoSecret, http.StatusBadRequest)
 	wantAK, wantSecret, wantLanguage = "key-fixture-a", "fixture-secret-a", "en"
 	call(http.MethodPost, testPath+"alpha", admin, updated, http.StatusOK)
-	if got := call(http.MethodGet, configPath+"alpha", admin, "", http.StatusOK); !strings.Contains(got, `"clusterId":"fixture-alpha"`) || !strings.Contains(got, `"accessKeyId":"key-fixture-a"`) {
+	if got := call(http.MethodGet, configPath+"alpha", admin, "", http.StatusOK); !strings.Contains(got, `"clusterId":"fixture-alpha"`) || !strings.Contains(got, `"accessKeyId":"key-fixture-a"`) || !strings.Contains(got, `"mode":"chat"`) {
 		t.Fatalf("testing draft changed saved settings: %s", got)
 	}
-	call(http.MethodPut, configPath+"alpha", admin, updated, http.StatusOK)
+	if got := call(http.MethodPut, configPath+"alpha", admin, updated, http.StatusOK); !strings.Contains(got, `"mode":"agent"`) {
+		t.Fatalf("save response missing Agent mode: %s", got)
+	}
+	if got := call(http.MethodPut, configPath+"alpha", admin, strings.Replace(updated, `,"mode":"agent"`, "", 1), http.StatusOK); strings.Contains(got, `"language"`) {
+		t.Fatal("legacy page language must not be saved in cluster settings")
+	}
 	stored, err := sup.repo.GetACKAgentConfig(t.Context(), "alpha")
-	if err != nil || stored.AccessKeySecret != wantSecret || stored.ClusterID != "fixture-updated" || stored.TimeoutSeconds != 60 {
-		t.Fatal("expected updated settings using the original secret")
+	if err != nil || stored.AccessKeySecret != wantSecret || stored.ClusterID != "fixture-updated" || stored.TimeoutSeconds != 300 || stored.Region != ackAgentRegion || stored.Mode != ackModeAgent {
+		t.Fatal("expected updated settings using the original secret, fixed region and saved mode")
 	}
 	if got := call(http.MethodGet, configPath+"beta", admin, "", http.StatusOK); !strings.Contains(got, `"configured":false`) {
 		t.Fatalf("settings leaked to beta: %s", got)
@@ -137,6 +150,30 @@ func TestACKAgentSettings(t *testing.T) {
 	call(http.MethodPost, testPath+"alpha", admin, updated, http.StatusBadRequest)
 	if hits != 3 {
 		t.Fatalf("expected three explicit tests, got %d", hits)
+	}
+}
+
+func TestACKAgentFixedRegionPreservesLegacyHistory(t *testing.T) {
+	const admin = "alice@example.com"
+	const path = "/api/ack-agent/config?cluster=alpha"
+	g, sup, _ := testGatewayWithAdmins(t, admin)
+	legacy := ackAgentConfig{Region: "cn-beijing", ClusterID: "fixture-alpha", AccessKeyID: "key-fixture-a", AccessKeySecret: "fixture-secret-a"}
+	if err := sup.repo.SetACKAgentConfig(t.Context(), "alpha", legacy); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		body := ""
+		if method == http.MethodPut {
+			body = `{"region":"cn-shanghai","clusterId":"fixture-alpha","accessKeyId":"key-fixture-a"}`
+		}
+		res := doJSON(g, sessionRequestAs(method, path, admin, body))
+		if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"region":"cn-hangzhou"`) || !strings.Contains(res.Body.String(), `"configured":true`) {
+			t.Fatalf("%s status=%d body=%s", method, res.Code, res.Body)
+		}
+	}
+	stored, err := sup.repo.GetACKAgentConfig(t.Context(), "alpha")
+	if err != nil || ackInvestigationHistoryBackend(stored) != ackInvestigationHistoryBackend(legacy) {
+		t.Fatal("fixed region changed the legacy history scope")
 	}
 }
 
@@ -207,7 +244,7 @@ func assertACKAgentProbe(t *testing.T, r *http.Request, key, secret, language st
 		RunID          string         `json:"runId"`
 		ForwardedProps map[string]any `json:"forwardedProps"`
 	}
-	if err := json.Unmarshal(body, &payload); err != nil || len(payload.ThreadID) != 32 || len(payload.RunID) != 32 || payload.RunID == payload.ThreadID || len(payload.ForwardedProps) != 3 || payload.ForwardedProps["type"] != "QA" || payload.ForwardedProps["agentMode"] != false || payload.ForwardedProps["language"] != language || strings.Contains(string(body), "fixture-") || strings.Contains(string(body), "clusterId") {
+	if err := json.Unmarshal(body, &payload); err != nil || len(payload.ThreadID) != 32 || len(payload.RunID) != 32 || payload.RunID == payload.ThreadID || len(payload.ForwardedProps) != 3 || payload.ForwardedProps["language"] != language || payload.ForwardedProps["type"] != "QA" || payload.ForwardedProps["agentMode"] != false || strings.Contains(string(body), "fixture-") || strings.Contains(string(body), "clusterId") {
 		t.Fatal("probe should send only a knowledge question with no credentials or cluster context")
 	}
 	sum := sha256.Sum256(body)
@@ -233,11 +270,49 @@ func assertACKAgentProbe(t *testing.T, r *http.Request, key, secret, language st
 	}
 }
 
+func TestACKPatchToolTarget(t *testing.T) {
+	const resource = `"namespace":"default","kind":"deployment","name":"nginx"`
+	expected := ackAgentToolTarget{ClusterID: "c-expected", Kind: "Deployment", Namespace: "default", Name: "nginx"}
+	for _, test := range []struct {
+		name, args, block string
+	}{
+		{"camel case", `{"clusterId":"c-expected",` + resource + `}`, ""},
+		{"snake case", `{"cluster_id":"c-expected",` + resource + `}`, ""},
+		{"same aliases", `{"clusterId":"c-expected","cluster_id":"c-expected",` + resource + `}`, ""},
+		{"conflicting aliases", `{"clusterId":"c-other","cluster_id":"c-expected",` + resource + `}`, "target_cluster_unavailable"},
+		{"different cluster", `{"cluster_id":"c-other",` + resource + `}`, "target_not_verified"},
+		{"missing cluster", `{` + resource + `}`, "target_cluster_unavailable"},
+		{"nested cluster", `{"patch":{"clusterId":"c-expected"},` + resource + `}`, "target_cluster_unavailable"},
+		{"null cluster", `{"cluster_id":null,` + resource + `}`, "target_cluster_unavailable"},
+		{"duplicate field", `{"clusterId":"c-other","clusterId":"c-expected",` + resource + `}`, "target_unavailable"},
+		{"duplicate case variant", `{"clusterId":"c-other","ClusterID":"c-expected",` + resource + `}`, "target_unavailable"},
+		{"wrong type", `{"cluster_id":["c-expected"],` + resource + `}`, "target_unavailable"},
+		{"different namespace", `{"cluster_id":"c-expected","namespace":"shop","kind":"deployment","name":"nginx"}`, "target_not_verified"},
+		{"different kind", `{"cluster_id":"c-expected","namespace":"default","kind":"daemonset","name":"nginx"}`, "target_not_verified"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			item := ackAgentInterrupt{
+				Reason: ackToolApproval, Tool: ackResourcePatchTool, Message: "Patch workload?",
+				target: parseACKToolTarget(ackResourcePatchTool, test.args),
+			}
+			reviewACKTool(&item, expected, "")
+			if item.ApprovalBlock != test.block || item.CanApprove != (test.block == "") {
+				t.Fatalf("canApprove = %v, approvalBlock = %q, want %q", item.CanApprove, item.ApprovalBlock, test.block)
+			}
+		})
+	}
+}
+
 func TestACKAgentProbeStream(t *testing.T) {
+	const tools = `data: {"type":"TOOL_CALL_START","toolCallId":"tool-1","toolCallName":"inspect"}` + "\n\n" +
+		`data: {"type":"TOOL_CALL_ARGS","toolCallId":"tool-1","delta":"private arguments"}` + "\n\n" +
+		`data: {"type":"TOOL_CALL_END","toolCallId":"tool-1"}` + "\n\n" +
+		`data: {"type":"TOOL_CALL_RESULT","toolCallId":"tool-1","content":"private result"}` + "\n\n"
 	for _, tc := range []struct{ name, stream, want string }{
 		{"success", ": heartbeat\n\n" + ackAgentTestAnswer + ackAgentTestSuccess, ""},
-		{"interrupt", ackAgentTestAnswer + "data: {\"type\":\"RUN_FINISHED\",\"outcome\":{\"type\":\"interrupt\"}}\n\n", "requested input"},
-		{"tool event", "data: {\"type\":\"TOOL_CALL_START\"}\n\n" + ackAgentTestAnswer + ackAgentTestSuccess, "attempted to use a tool"},
+		{"interrupt after tool calls", tools + ackAgentTestAnswer + "data: {\"type\":\"RUN_FINISHED\",\"outcome\":{\"type\":\"interrupt\"}}\n\n", "requested input"},
+		{"tool calls followed by answer", tools + ackAgentTestAnswer + ackAgentTestSuccess, ""},
+		{"tool calls without answer", tools + ackAgentTestSuccess, "did not complete"},
 		{"missing answer", ackAgentTestSuccess, "did not complete"},
 		{"missing finish", ackAgentTestAnswer, "closed the stream"},
 		{"malformed", "data: not-json\n\n", "invalid event"},
@@ -249,6 +324,12 @@ func TestACKAgentProbeStream(t *testing.T) {
 				t.Fatalf("unexpected stream result: %v", err)
 			}
 		})
+	}
+	var answer strings.Builder
+	if err := readACKAgentEvents(strings.NewReader(tools+ackAgentTestAnswer+ackAgentTestSuccess), func(text string) {
+		answer.WriteString(text)
+	}, "", "", false); err != nil || answer.String() != "A Pod is a Kubernetes workload unit." {
+		t.Fatalf("expected only the answer text, got %q: %v", answer.String(), err)
 	}
 	if err := ackAgentPublicClient.CheckRedirect(new(http.Request), nil); err != http.ErrUseLastResponse {
 		t.Fatalf("ACK Agent redirects must not be followed: %v", err)
@@ -290,15 +371,20 @@ func TestACKAgentPostgres(t *testing.T) {
 	}
 	check(repo.AddCluster(ClusterRecord{Name: "alpha", TimelineID: "fixture-alpha"}))
 	check(repo.AddCluster(ClusterRecord{Name: "beta", TimelineID: "fixture-beta"}))
-	cfg := ackAgentConfig{Region: "cn-hangzhou", ClusterID: "fixture-cluster", AccessKeyID: "fixture-key-a", AccessKeySecret: "fixture-secret-a", Language: "zh", TimeoutSeconds: 45}
+	cfg := ackAgentConfig{Region: "cn-hangzhou", ClusterID: "fixture-cluster", AccessKeyID: "fixture-key-a", AccessKeySecret: "fixture-secret-a", Mode: ackModeChat, TimeoutSeconds: 45}
 	check(repo.SetACKAgentConfig(ctx, "alpha", cfg))
 	if get("alpha") != cfg || get("beta") != (ackAgentConfig{}) {
 		t.Fatal("persisted settings did not round-trip independently by cluster")
 	}
+	_, err = db.ExecContext(ctx, `UPDATE radar_mc_clusters SET ack_agent_config = ack_agent_config || '{"language":"en"}'::jsonb WHERE name = 'alpha'`)
+	check(err)
+	if get("alpha") != cfg {
+		t.Fatal("legacy saved language should not affect the loaded configuration")
+	}
 	change := cfg
-	change.Language, change.AccessKeySecret = "en", ""
+	change.Mode, change.AccessKeySecret = ackModeAgent, ""
 	check(repo.SetACKAgentConfig(ctx, "alpha", change))
-	if got := get("alpha"); got.Language != "en" || got.AccessKeySecret != cfg.AccessKeySecret {
+	if got := get("alpha"); got.Mode != ackModeAgent || got.AccessKeySecret != cfg.AccessKeySecret {
 		t.Fatal("stored secret was not reused")
 	}
 	rotation := cfg

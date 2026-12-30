@@ -21,6 +21,11 @@ interface GatewayCluster {
   opsPsaExempt?: boolean
 }
 
+// 首启空态的一键授权入口：ROS 预填页只创建 RAM 用户与最小权限策略，
+// AK/SK 仍需在 RAM 控制台生成后配置到网关环境变量（与 /clusters 页同款链接）。
+const ROS_RAM_SETUP_URL =
+  'https://ros.console.aliyun.com/cn-hangzhou/stacks/create?templateType=url&templateUrl=https%3A%2F%2Fraw.githubusercontent.com%2Fvision4fun%2Fqadar%2Frefs%2Fheads%2Fmain%2Fdocs%2Fradar-ram-v2.ros.json&step=1&stackNamePrefix=radar-ram&disableRollback=false'
+
 // The gateway serves its management API at the origin root — outside every
 // cluster's base path — so these fetches deliberately bypass apiFetch's
 // cluster-scoped apiBase (same contract as GatewayClusterSwitcher).
@@ -499,7 +504,13 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
           <p className="mt-2 flex items-center gap-2 text-sm text-theme-text-secondary"><Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading…</p>
         )}
         {clusters && clusters.length === 0 && (
-          <p className="mt-2 text-sm text-theme-text-secondary">No clusters yet — adopt one below.</p>
+          <div className="mt-2 space-y-1">
+            <p className="text-sm text-theme-text-secondary">No clusters yet — adopt one below.</p>
+            <p className="text-xs text-theme-text-tertiary">
+              First time here? Create the RAM user and least-privilege policies for the global Aliyun AccessKey in one click, then generate its AK/SK in the RAM console and set the gateway environment variables.{' '}
+              <a href={ROS_RAM_SETUP_URL} target="_blank" rel="noreferrer" className="text-accent-text hover:underline">Create the Radar RAM user via ROS</a>
+            </p>
+          </div>
         )}
         {removeWarning && (
           <p role="status" className="mt-2 text-xs text-amber-700 dark:text-amber-300">

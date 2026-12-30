@@ -94,6 +94,10 @@ type clusterRepo interface {
 	GetACKAgentConfig(ctx context.Context, cluster string) (ackAgentConfig, error)
 	SetACKAgentConfig(ctx context.Context, cluster string, cfg ackAgentConfig) error
 	DeleteACKAgentConfig(ctx context.Context, cluster string) error
+	CreateACKInvestigationIndex(ctx context.Context, row ackInvestigationIndex) error
+	ClaimACKInvestigationTurn(ctx context.Context, row ackInvestigationIndex, nextTurn int, at time.Time) (bool, error)
+	UpdateACKInvestigationIndex(ctx context.Context, id, status string, at time.Time) error
+	ListACKInvestigationIndexes(ctx context.Context, owner, instance, backend, id string, since time.Time) ([]ackInvestigationIndex, error)
 
 	// Per-cluster child launch parameter overrides (store_childparams.go):
 	// the whitelisted catalog in childparams.go decides which keys exist;
@@ -199,6 +203,27 @@ func (s *pgStore) migrate(ctx context.Context) error {
 			identity_groups JSONB,
 			disabled BOOLEAN NOT NULL DEFAULT false
 		)`,
+		`CREATE TABLE IF NOT EXISTS radar_mc_ack_investigations (
+			id          TEXT PRIMARY KEY,
+			owner_name  TEXT NOT NULL REFERENCES radar_mc_users(username) ON DELETE CASCADE,
+			timeline_id TEXT NOT NULL REFERENCES radar_mc_clusters(timeline_id) ON DELETE CASCADE,
+			instance    TEXT NOT NULL,
+			backend     TEXT NOT NULL,
+			kind        TEXT NOT NULL,
+			api_group   TEXT NOT NULL,
+			api_version TEXT NOT NULL,
+			resource    TEXT NOT NULL,
+			namespace   TEXT NOT NULL,
+			name        TEXT NOT NULL,
+			status      TEXT NOT NULL,
+			created_at  TIMESTAMPTZ NOT NULL,
+			updated_at  TIMESTAMPTZ NOT NULL
+		)`,
+		`ALTER TABLE radar_mc_ack_investigations ADD COLUMN IF NOT EXISTS turns INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE radar_mc_ack_investigations ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'chat'`,
+		`ALTER TABLE radar_mc_ack_investigations ADD COLUMN IF NOT EXISTS opening_question BOOLEAN NOT NULL DEFAULT FALSE`,
+		`CREATE INDEX IF NOT EXISTS radar_mc_ack_owner_idx ON radar_mc_ack_investigations (owner_name, timeline_id, updated_at DESC, id DESC)`,
+		`CREATE INDEX IF NOT EXISTS radar_mc_ack_expiry_idx ON radar_mc_ack_investigations (updated_at)`,
 		`CREATE TABLE IF NOT EXISTS radar_mc_projects (
 			cluster     TEXT NOT NULL REFERENCES radar_mc_clusters(name) ON DELETE CASCADE,
 			name        TEXT NOT NULL,

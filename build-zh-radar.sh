@@ -18,5 +18,6 @@ echo "Building frontend (zh-CN)..."
 
 make -C "$RADAR" embed
 mkdir -p "$HERE/bin"
-go -C "$RADAR" build -o "$HERE/bin/radar-zh" ./cmd/explorer
+VERSION="${VERSION:-$(git -C "$RADAR" describe --tags --match 'v*' --always --dirty 2>/dev/null || echo dev)}"
+go -C "$RADAR" build -ldflags "-X main.version=$VERSION" -o "$HERE/bin/radar-zh" ./cmd/explorer
 echo "Build complete (zh-CN): $HERE/bin/radar-zh"
