@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -121,6 +122,10 @@ func (g *gateway) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	expiresAt := time.Now().AddDate(0, 0, req.ExpiresInDays)
 	rec, plaintext, err := g.sup.repo.CreateToken(user.Username, name, expiresAt)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			g.unauthenticated(w, r)
+			return
+		}
 		if errors.Is(err, errTokenLimit) {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return

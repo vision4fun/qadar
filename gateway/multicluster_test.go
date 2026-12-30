@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -20,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	pkgauth "github.com/skyhook-io/radar/pkg/auth"
 	"github.com/skyhook-io/radar/pkg/traffic"
 	appsv1 "k8s.io/api/apps/v1"
@@ -37,6 +39,136 @@ func writeTemp(t *testing.T, name, content string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestResolvePostgresDSN(t *testing.T) {
+	const (
+		user     = "user@tenant:radar+ test"
+		password = " fixture p@ss:/?#%'\\="
+		database = "radar/tenant?db#%"
+		flagDSN  = "host=flag.example dbname=radar"
+		envDSN   = "postgres://env.example/radar"
+	)
+	for _, key := range []string{"HOST", "PORT", "USER", "PASSWORD", "DATABASE", "SSLMODE"} {
+		t.Setenv(postgresEnvPrefix+key, "")
+	}
+	t.Setenv(postgresDSNEnv, "")
+
+	resolve := func(t *testing.T, args ...string) (string, error) {
+		t.Helper()
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		fs.String("postgres-dsn", "", postgresDSNFlagHelp)
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		return resolvePostgresDSN(fs)
+	}
+
+	t.Run("missing", func(t *testing.T) {
+		if _, err := resolve(t); err == nil || !strings.Contains(err.Error(), "PostgreSQL configuration is required") {
+			t.Fatalf("expected missing PostgreSQL configuration, got %v", err)
+		}
+	})
+	t.Run("partial", func(t *testing.T) {
+		t.Setenv("RADAR_POSTGRES_PASSWORD", password)
+		_, err := resolve(t)
+		if err == nil || !strings.Contains(err.Error(), "RADAR_POSTGRES_HOST, RADAR_POSTGRES_USER, RADAR_POSTGRES_DATABASE") || strings.Contains(err.Error(), password) {
+			t.Fatal("expected required variable names without credential values")
+		}
+	})
+	t.Run("precedence", func(t *testing.T) {
+		t.Setenv("RADAR_POSTGRES_PORT", "invalid")
+		t.Setenv(postgresDSNEnv, envDSN)
+		if got, err := resolve(t, "--postgres-dsn", flagDSN); err != nil || got != flagDSN {
+			t.Fatal("explicit DSN must win over both environment forms")
+		}
+		if got, err := resolve(t); err != nil || got != envDSN {
+			t.Fatal("complete DSN environment variable must win over incomplete split configuration")
+		}
+		if _, err := resolve(t, "--postgres-dsn="); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+			t.Fatal("an explicitly empty DSN must not fall back to environment values")
+		}
+	})
+
+	t.Setenv("RADAR_POSTGRES_HOST", "db.example")
+	t.Setenv("RADAR_POSTGRES_USER", user)
+	t.Setenv("RADAR_POSTGRES_PASSWORD", password)
+	t.Setenv("RADAR_POSTGRES_DATABASE", database)
+	t.Run("defaults and escaping", func(t *testing.T) {
+		dsn, err := resolve(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := pgx.ParseConfig(dsn)
+		if err != nil {
+			t.Fatal("pgx rejected the generated DSN")
+		}
+		if cfg.Host != "db.example" || cfg.Port != 5432 || cfg.User != user || cfg.Password != password || cfg.Database != database || cfg.TLSConfig == nil || len(cfg.Fallbacks) != 0 {
+			t.Fatal("pgx did not recover the original fields or the default port and TLS settings")
+		}
+	})
+	t.Run("IPv6 and child schema", func(t *testing.T) {
+		t.Setenv("RADAR_POSTGRES_HOST", "[2001:db8::1]")
+		t.Setenv("RADAR_POSTGRES_PORT", "55432")
+		t.Setenv("RADAR_POSTGRES_SSLMODE", "disable")
+		dsn, err := resolve(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dsn, err = timelineChildDSN(dsn, "radar_tl_test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := pgx.ParseConfig(dsn)
+		if err != nil || cfg.Host != "2001:db8::1" || cfg.Port != 55432 || cfg.Password != password || cfg.Database != database || cfg.TLSConfig != nil || cfg.RuntimeParams["search_path"] != "radar_tl_test" {
+			t.Fatal("child DSN did not retain IPv6, connection fields and its schema")
+		}
+	})
+	for _, tc := range []struct{ key, value string }{
+		{"RADAR_POSTGRES_HOST", "db.example:5432"},
+		{"RADAR_POSTGRES_PORT", "0"},
+		{"RADAR_POSTGRES_PORT", "65536"},
+		{"RADAR_POSTGRES_PORT", "not-a-port"},
+		{"RADAR_POSTGRES_SSLMODE", "invalid"},
+	} {
+		t.Run(tc.key+"/"+tc.value, func(t *testing.T) {
+			t.Setenv(tc.key, tc.value)
+			_, err := resolve(t)
+			if err == nil || !strings.Contains(err.Error(), tc.key) || strings.Contains(err.Error(), password) {
+				t.Fatal("expected a validation error naming the variable without credential values")
+			}
+		})
+	}
+}
+
+func TestLoadAliyunCredentialsFromEnv(t *testing.T) {
+	const fixtureID, fixtureSecret = "fixture-id", "fixture-secret"
+	for _, tc := range []struct {
+		name, id, secret string
+		invalid          bool
+	}{
+		{"disabled", "", "", false},
+		{"configured", fixtureID, fixtureSecret, false},
+		{"missing secret", fixtureID, "", true},
+		{"missing ID", "", fixtureSecret, true},
+		{"invalid ID", " " + fixtureID, fixtureSecret, true},
+		{"invalid secret", fixtureID, fixtureSecret + "\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(aliyunAccessKeyIDEnv, tc.id)
+			t.Setenv(aliyunAccessKeySecretEnv, tc.secret)
+			key, err := loadAliyunCredentialsFromEnv()
+			if !tc.invalid {
+				if err != nil || key != (aliyunCredentials{AccessKeyID: tc.id, AccessKeySecret: tc.secret}) {
+					t.Fatal("valid credential configuration rejected")
+				}
+				return
+			}
+			if err == nil || key != (aliyunCredentials{}) || strings.Contains(err.Error(), fixtureID) || strings.Contains(err.Error(), fixtureSecret) {
+				t.Fatal("invalid credential configuration accepted or exposed its values")
+			}
+		})
+	}
 }
 
 const minimalKubeconfig = `apiVersion: v1
@@ -99,7 +231,8 @@ type memRepo struct {
 	tokens []memToken
 	// Gateway-wide ACR connection (store_acr.go), mirroring the
 	// radar_mc_state 'acr_config' blob; the zero value means unset.
-	acrCfg acrConfig
+	acrCfg      acrConfig
+	ackAgentCfg map[string]ackAgentConfig
 	// Per-cluster child launch parameter overrides (store_childparams.go),
 	// mirroring radar_mc_cluster_params; only non-empty overrides stored.
 	childParams map[string]map[string]string
@@ -132,6 +265,7 @@ func newMemRepo() *memRepo {
 			"carol@example.com": nil, "dave@example.com": nil,
 		},
 		disabled:    map[string]bool{},
+		ackAgentCfg: map[string]ackAgentConfig{},
 		childParams: map[string]map[string]string{},
 	}
 }
@@ -187,6 +321,7 @@ func (m *memRepo) DeleteCluster(name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.recs, name)
+	delete(m.ackAgentCfg, name)
 	// FK ON DELETE CASCADE: the cluster's projects (and their members and
 	// namespace associations) and direct grant rows go with it.
 	projects := m.projects[:0]
@@ -758,6 +893,28 @@ func TestGatewayIdentityPassthrough(t *testing.T) {
 	})
 }
 
+func TestGatewayProxyErrorLogUsesAuthenticatedUser(t *testing.T) {
+	gw, sup, _ := testGatewayWithAdmins(t, "alice@example.com")
+	proxy := gw.proxyFor(sup.find("alpha"))
+	direct := proxy.Director
+	proxy.Director = func(r *http.Request) {
+		direct(r)
+		r.URL.Scheme = "unavailable"
+	}
+
+	out := captureLog(t)
+	r := sessionRequest(http.MethodGet, "/c/alpha/api/topology")
+	r.Header.Set("X-Forwarded-User", "spoofed@example.com")
+	if rec := doJSON(gw, r); rec.Code != http.StatusBadGateway {
+		t.Fatalf("proxy error status = %d, body = %q", rec.Code, rec.Body)
+	}
+	line := out.String()
+	if strings.Count(line, "\n") != 1 || !strings.HasPrefix(line, "[multicluster] proxy alpha: ") ||
+		!strings.Contains(line, `user="alice@example.com"`) || strings.Contains(line, "spoofed@example.com") {
+		t.Fatalf("unexpected proxy log: %q", line)
+	}
+}
+
 func TestGatewayUnauthenticated(t *testing.T) {
 	gw, _, _ := testGateway(t)
 
@@ -1226,6 +1383,83 @@ func TestValidatePrometheus(t *testing.T) {
 	}
 }
 
+const fixtureAliyunPrometheusURL = "https://cn-hangzhou.arms.aliyuncs.com:9443/api/v1/prometheus/fixture"
+
+func TestGlobalAliyunPrometheusAuthorization(t *testing.T) {
+	cfg := Config{aliyun: aliyunCredentials{AccessKeyID: "fixture-id", AccessKeySecret: "fixture-secret"}}
+	rec := ClusterRecord{PrometheusURL: fixtureAliyunPrometheusURL, PrometheusUseGlobalAK: true}
+	const want = "Basic Zml4dHVyZS1pZDpmaXh0dXJlLXNlY3JldA=="
+	if err := cfg.validatePrometheusConnection(rec); err != nil || cfg.prometheusAuthorization(rec) != want {
+		t.Fatalf("official HTTPS endpoint rejected: %v", err)
+	}
+	if (&Config{}).prometheusAuthorization(rec) != "" {
+		t.Fatal("derived authorization without startup credentials")
+	}
+	for _, bad := range []string{
+		"", "http://cn-hangzhou.arms.aliyuncs.com:9443/api/v1/prometheus/fixture",
+		"https://cn-hangzhou.arms.aliyuncs.com.example.org/api/v1/prometheus/fixture",
+		"https://cn-hangzhou.arms.aliyuncs.com:8080/api/v1/prometheus/fixture",
+		"https://user@cn-hangzhou.arms.aliyuncs.com/api/v1/prometheus/fixture",
+		"https://cn-hangzhou.arms.aliyuncs.com/other",
+		fixtureAliyunPrometheusURL + "?x=y", fixtureAliyunPrometheusURL + "#fragment",
+	} {
+		invalid := rec
+		invalid.PrometheusURL = bad
+		if cfg.validatePrometheusConnection(invalid) == nil || cfg.prometheusAuthorization(invalid) != "" {
+			t.Errorf("global authentication accepted for %q", bad)
+		}
+	}
+	rec.PrometheusHeader = "Bearer local"
+	if cfg.validatePrometheusConnection(rec) == nil || cfg.prometheusAuthorization(rec) != "" {
+		t.Fatal("accepted conflicting local and global credentials")
+	}
+	rec.PrometheusUseGlobalAK = false
+	if cfg.prometheusAuthorization(rec) != rec.PrometheusHeader {
+		t.Fatal("local authorization was overridden by startup credentials")
+	}
+}
+
+func TestGlobalAliyunPrometheusSLSEndpoint(t *testing.T) {
+	const host = "workspace-default-cms-1234567890123456-cn-beijing.cn-beijing.log.aliyuncs.com"
+	const path = "/prometheus/workspace-default-cms-1234567890123456-cn-beijing/aliyun-prom-fixture"
+	const endpoint = "https://" + host + path
+	cfg := Config{aliyun: aliyunCredentials{AccessKeyID: "fixture-id", AccessKeySecret: "fixture-secret"}}
+	const wantAuth = "Basic Zml4dHVyZS1pZDpmaXh0dXJlLXNlY3JldA=="
+	for _, tc := range []struct {
+		name, url string
+		allowed   bool
+	}{
+		{"workspace project", endpoint, true},
+		{"another project, explicit HTTPS port and trailing slash", "https://another-project.cn-hangzhou.log.aliyuncs.com:443/prometheus/another-project/metric_store/", true},
+		{"plaintext", "http://" + host + path, false},
+		{"wrong port", "https://" + host + ":9443" + path, false},
+		{"different project in path", "https://" + host + "/prometheus/other-project/aliyun-prom-fixture", false},
+		{"missing region", "https://project.log.aliyuncs.com/prometheus/project/store", false},
+		{"extra domain label", "https://extra." + host + path, false},
+		{"lookalike domain", "https://" + host + ".example.org" + path, false},
+		{"userinfo", "https://user@" + host + path, false},
+		{"empty metricstore", "https://" + host + strings.TrimSuffix(path, "aliyun-prom-fixture"), false},
+		{"extra path", endpoint + "/api/v1/query", false},
+		{"wrong path family", "https://" + host + "/api/v1/prometheus/fixture", false},
+		{"escaped separator", endpoint + "%2Fother", false},
+		{"dot segment", endpoint + "/../other", false},
+		{"query string", endpoint + "?query=up", false},
+		{"fragment", endpoint + "#fragment", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := ClusterRecord{PrometheusURL: tc.url, PrometheusUseGlobalAK: true}
+			err, auth := cfg.validatePrometheusConnection(rec), cfg.prometheusAuthorization(rec)
+			if tc.allowed {
+				if err != nil || auth != wantAuth {
+					t.Fatalf("SLS HTTPS endpoint rejected or missing expected authorization: %v", err)
+				}
+			} else if err == nil || auth != "" {
+				t.Fatal("invalid SLS endpoint was accepted or received authorization")
+			}
+		})
+	}
+}
+
 // TestValidatePrometheusScope mirrors the child's own scope rules: the two
 // trust assertions are mutually exclusive and the label must be an exact
 // key=value with a valid name and nonempty value.
@@ -1336,6 +1570,7 @@ func TestUpdateClusterPrometheus(t *testing.T) {
 	cfg.ChildPortBase = ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
 	cfg.RadarBin = fakeRadarBin(t)
+	cfg.aliyun = aliyunCredentials{AccessKeyID: "fixture-id", AccessKeySecret: "fixture-secret"}
 	repo := newMemRepo()
 	_ = repo.AddAdmin("alice@example.com")
 	sup, _ := runningSupervisorWithFakeKube(t, cfg, repo)
@@ -1405,6 +1640,40 @@ func TestUpdateClusterPrometheus(t *testing.T) {
 		}
 		if hasArg("--prometheus-") {
 			t.Fatalf("prometheus flags survived clear: %v", sup.find("alpha").cmdArgs)
+		}
+	})
+
+	t.Run("inherit, then replace with a local credential", func(t *testing.T) {
+		if rec := patch(fmt.Sprintf(`{"prometheusUrl":%q}`, fixtureAliyunPrometheusURL)); rec.Code != 200 {
+			t.Fatalf("configure URL: %d %s", rec.Code, rec.Body)
+		}
+		if rec := patch(`{"prometheusSingleCluster":true}`); rec.Code != 200 || !hasArg("--prometheus-single-cluster=") {
+			t.Fatalf("configure trust: %d %s", rec.Code, rec.Body)
+		}
+		before := sup.find("alpha")
+		if rec := patch(`{"prometheusUseGlobalAK":true}`); rec.Code != 200 {
+			t.Fatalf("select global mode: %d %s", rec.Code, rec.Body)
+		}
+		recs, _ := repo.ListClusters()
+		if !recs[0].PrometheusUseGlobalAK || recs[0].PrometheusHeader != "" || recs[0].PrometheusSingleCluster {
+			t.Fatal("expected only the global selector and cleared trust assertions")
+		}
+		if sup.find("alpha") == before || !hasArg("--prometheus-header-from-env=Authorization=") || hasArg("--prometheus-single-cluster=") {
+			t.Fatal("global selection did not restart the child with environment-based authentication")
+		}
+		status := doJSON(gw, sessionRequest("GET", "/api/clusters?managed=1")).Body.String()
+		argv := strings.Join(sup.find("alpha").cmdArgs, " ")
+		if !strings.Contains(status, `"prometheusUseGlobalAK":true`) || !strings.Contains(status, `"prometheusAuth":true`) ||
+			strings.Contains(status+argv, "fixture-secret") || strings.Contains(status+argv, "fixture-id") ||
+			strings.Contains(status+argv, cfg.prometheusAuthorization(recs[0])) {
+			t.Fatal("global status or child argv exposed credential material or omitted the authentication state")
+		}
+		if rec := patch(`{"prometheusHeader":"Bearer fixture-local"}`); rec.Code != 200 {
+			t.Fatalf("replace with local header: %d %s", rec.Code, rec.Body)
+		}
+		recs, _ = repo.ListClusters()
+		if recs[0].PrometheusUseGlobalAK || recs[0].PrometheusHeader != "Bearer fixture-local" {
+			t.Fatal("local override did not disable inheritance")
 		}
 	})
 

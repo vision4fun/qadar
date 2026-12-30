@@ -8,7 +8,8 @@ import { useState } from 'react'
 import { ChevronDown, Plus } from 'lucide-react'
 import { useNamespaces } from '@radar-web/api/client'
 import {
-  defaultContainer, timezoneOptions, type ContainerForm, type DeploymentForm, type DeploymentKept,
+  APP_WORKLOADS, appSelectorKey, defaultContainer, governingServiceName, timezoneOptions,
+  type AppWorkloadKind, type ContainerForm, type DeploymentForm, type DeploymentKept, type FormWorkloadKind,
 } from './deploymentForm'
 import {
   AffinityEditor, CheckField, FIELD, Field, HelpTip, KvEditor, PortsEditor, ProbeEditor,
@@ -62,7 +63,7 @@ function AdvancedProperties({ container, setContainer, resourcesKept, timezoneKe
   )
 }
 
-export function DeploymentFormBody({ form, set, containerIndex, setContainerIndex, idPrefix, kept, workloadKind = 'Deployment', replicaLock }: {
+export function DeploymentFormBody({ form, set, containerIndex, setContainerIndex, idPrefix, kept, workloadKind = 'Deployment', onWorkloadKindChange, replicaLock }: {
   form: DeploymentForm
   set: (patch: Partial<DeploymentForm>) => void
   containerIndex: number
@@ -71,11 +72,15 @@ export function DeploymentFormBody({ form, set, containerIndex, setContainerInde
   idPrefix: string
   /** 编辑模式：实时对象中表单无法表达、将原样保留的部分。 */
   kept?: DeploymentKept
-  /** 编辑目标的 kind：StatefulSet 隐藏升级策略卡片（其 updateStrategy 等不建模、原样保留）。 */
-  workloadKind?: 'Deployment' | 'StatefulSet' | 'Rollout'
+  workloadKind?: FormWorkloadKind
+  /** 只有创建时可选择工作负载类型。 */
+  onWorkloadKindChange?: (kind: AppWorkloadKind) => void
   replicaLock?: { value: string; reason: string }
 }) {
   const availableNamespaces = useNamespaces()
+  const stateful = workloadKind === 'StatefulSet'
+  const daemon = workloadKind === 'DaemonSet'
+  const selectorKey = !kept && (stateful || daemon) ? appSelectorKey(workloadKind) : undefined
   const index = Math.min(containerIndex, form.containers.length - 1)
   const container = form.containers[index]
   const setContainer = (patch: Partial<ContainerForm>) => set({
@@ -90,7 +95,7 @@ export function DeploymentFormBody({ form, set, containerIndex, setContainerInde
     <div className="space-y-4">
       <h3 className="text-sm font-semibold text-theme-text-primary">Basic information</h3>
       <div className="space-y-3">
-          <TextField id={`${idPrefix}-app-group`} label="Application group" value={form.appGroup} onChange={(appGroup) => set({ appGroup })} placeholder="shop" hint="Optional. Sets app.kubernetes.io/name on the Deployment and its Pods; workloads with the same group in this namespace are grouped as one application." />
+          <TextField id={`${idPrefix}-app-group`} label="Application group" value={form.appGroup} onChange={(appGroup) => set({ appGroup })} placeholder="shop" hint="Optional. Sets app.kubernetes.io/name on the workload and its Pods; workloads with the same group in this namespace are grouped as one application." />
           <div className="grid gap-3 sm:grid-cols-2">
             {kept ? (
               <Field label="Application name"><div className={`${FIELD} text-theme-text-tertiary`}>{form.name}</div></Field>
@@ -102,17 +107,36 @@ export function DeploymentFormBody({ form, set, containerIndex, setContainerInde
             ) : (
               <TextField id={`${idPrefix}-namespace`} label="Namespace" value={form.namespace} onChange={(namespace) => set({ namespace })} placeholder="Choose a namespace" list={`${idPrefix}-namespaces`} />
             )}
-            <TextField
-              id={`${idPrefix}-replicas`}
-              label="Replicas"
-              value={replicaLock?.value ?? form.replicas}
-              onChange={(replicas) => { if (!replicaLock) set({ replicas }) }}
-              type="number"
-              disabled={Boolean(replicaLock)}
-              describedBy={replicaLock ? `${idPrefix}-replicas-reason` : undefined}
-            />
-            <Field label="Type"><div className={`${FIELD} text-theme-text-tertiary`}>{workloadKind === 'StatefulSet' ? 'Stateful (StatefulSet)' : workloadKind === 'Rollout' ? 'Rollout (Argo)' : 'Stateless (Deployment)'}</div></Field>
+            {onWorkloadKindChange ? (
+              <SelectField<AppWorkloadKind> label="Workload type" value={workloadKind === 'Rollout' ? 'Deployment' : workloadKind} onChange={onWorkloadKindChange} options={Object.keys(APP_WORKLOADS).map((kind) => ({ value: kind as AppWorkloadKind, label: kind }))} />
+            ) : (
+              <Field label="Type"><div className={`${FIELD} text-theme-text-tertiary`}>{stateful ? 'Stateful (StatefulSet)' : daemon ? 'Per node (DaemonSet)' : workloadKind === 'Rollout' ? 'Rollout (Argo)' : 'Stateless (Deployment)'}</div></Field>
+            )}
+            {daemon ? <p className={`${KEPT_HINT} self-center`}>DaemonSet runs one Pod on each eligible node. Use node affinity and tolerations to control placement.</p> : (
+              <TextField
+                id={`${idPrefix}-replicas`}
+                label="Replicas"
+                value={replicaLock?.value ?? form.replicas}
+                onChange={(replicas) => { if (!replicaLock) set({ replicas }) }}
+                type="number"
+                disabled={Boolean(replicaLock)}
+                describedBy={replicaLock ? `${idPrefix}-replicas-reason` : undefined}
+              />
+            )}
           </div>
+          {!kept && stateful && (
+            <SectionCard title="Governing Service" hint="A headless Service gives StatefulSet Pods stable DNS names. Use a separate Service for application traffic.">
+              <div className="grid gap-2 sm:grid-cols-2">
+                <SelectField label="Governing Service mode" value={form.governingServiceMode} onChange={(governingServiceMode) => set({ governingServiceMode, governingServiceName: '' })} options={[
+                  { value: 'create', label: 'Create headless Service' },
+                  { value: 'existing', label: 'Use existing headless Service' },
+                ]} />
+                <TextField id={`${idPrefix}-service-name`} label="Governing Service name" value={form.governingServiceName} onChange={(governingServiceName) => set({ governingServiceName })} placeholder={governingServiceName({ ...form, governingServiceName: '' }) || 'Enter the Service name'} />
+              </div>
+              {form.governingServiceMode === 'existing' && <p className={KEPT_HINT}>The Service must already exist in this namespace and select this StatefulSet’s Pods. It is not modified by this form.</p>}
+            </SectionCard>
+          )}
+          {selectorKey && <p className={KEPT_HINT}>Generated Pod selector label: <code>{selectorKey}={form.name.trim() || '…'}</code></p>}
           {replicaLock && <p id={`${idPrefix}-replicas-reason`} className={KEPT_HINT}>{replicaLock.reason}</p>}
           {!kept && (
             <datalist id={`${idPrefix}-namespaces`}>
@@ -200,7 +224,7 @@ export function DeploymentFormBody({ form, set, containerIndex, setContainerInde
             )}
           </SectionCard>
           <SectionCard title="Volumes">
-            <VolumesEditor rows={container.volumes} onChange={(volumes) => setContainer({ volumes })} />
+            <VolumesEditor rows={container.volumes} onChange={(volumes) => setContainer({ volumes })} allowClaimTemplates={!kept && stateful} />
             {Boolean(kept?.volumes.length) && (
               <p className={KEPT_HINT}>Volumes kept unchanged: <code>{kept!.volumes.join(', ')}</code></p>
             )}
@@ -242,8 +266,30 @@ export function DeploymentFormBody({ form, set, containerIndex, setContainerInde
       <h3 className="border-t border-theme-border pt-3 text-sm font-semibold text-theme-text-primary">Advanced configuration</h3>
       <div className="space-y-3">
           <SectionCard title="Scheduling">
-            {workloadKind === 'StatefulSet' ? (
-              <p className={KEPT_HINT}>The StatefulSet update strategy, governing Service and volume claim templates are not covered by this form and stay unchanged.</p>
+            {(stateful || daemon) ? (
+              kept ? (
+                <p className={KEPT_HINT}>{stateful
+                  ? 'The StatefulSet update strategy, governing Service and volume claim templates are not covered by this form and stay unchanged.'
+                  : 'The DaemonSet update strategy stays unchanged. Edit it in the YAML step.'}</p>
+              ) : (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <SelectField label="Update strategy" value={form.updateStrategy} onChange={(updateStrategy) => set({ updateStrategy })} options={[
+                    { value: '', label: 'Kubernetes default' },
+                    { value: 'RollingUpdate', label: 'RollingUpdate' },
+                    { value: 'OnDelete', label: 'OnDelete' },
+                  ]} />
+                  {stateful && <SelectField label="Pod management policy" value={form.podManagementPolicy} onChange={(podManagementPolicy) => set({ podManagementPolicy })} options={[
+                    { value: 'OrderedReady', label: 'OrderedReady' },
+                    { value: 'Parallel', label: 'Parallel' },
+                  ]} />}
+                  {form.updateStrategy === 'RollingUpdate' && (stateful ? (
+                    <TextField label="Partition" value={form.partition} onChange={(partition) => set({ partition })} placeholder="0" hint="Only Pods with an ordinal at or above the partition are updated." />
+                  ) : (
+                    <TextField label="Max unavailable" value={form.daemonMaxUnavailable} onChange={(daemonMaxUnavailable) => set({ daemonMaxUnavailable })} placeholder="1" />
+                  ))}
+                  <TextField label="Min ready seconds" value={form.minReadySeconds} onChange={(minReadySeconds) => set({ minReadySeconds })} placeholder="0" />
+                </div>
+              )
             ) : workloadKind === 'Rollout' ? (
               <p className={KEPT_HINT}>The Rollout canary strategy (batches, pauses, traffic routing) is not covered by this form and stays unchanged.</p>
             ) : (
@@ -274,7 +320,7 @@ export function DeploymentFormBody({ form, set, containerIndex, setContainerInde
               <>
                 <div className="space-y-1"><span className="flex items-center gap-1.5 text-xs font-medium text-theme-text-secondary">Node affinity<HelpTip text="Restricts scheduling to nodes with matching labels. Required is a hard constraint; preferred is a soft preference." /></span><AffinityEditor rows={form.nodeAffinity} onChange={(nodeAffinity) => set({ nodeAffinity })} what="node affinity" needsTopology={false} /></div>
                 <div className="space-y-1"><span className="flex items-center gap-1.5 text-xs font-medium text-theme-text-secondary">Pod affinity<HelpTip text="Schedules this Pod near Pods with matching labels, such as co-locating with a cache it depends on. The topology key defines what near means (node, zone)." /></span><AffinityEditor rows={form.podAffinity} onChange={(podAffinity) => set({ podAffinity })} what="pod affinity" needsTopology /></div>
-                <div className="space-y-1"><span className="flex items-center gap-1.5 text-xs font-medium text-theme-text-secondary">Pod anti-affinity<HelpTip text="Keeps this Pod away from Pods with matching labels, such as spreading replicas across nodes for high availability. The topology key defines the spread scope (node, zone)." /></span><AffinityEditor rows={form.podAntiAffinity} onChange={(podAntiAffinity) => set({ podAntiAffinity })} what="pod anti-affinity" needsTopology /></div>
+                <div className="space-y-1"><span className="flex items-center gap-1.5 text-xs font-medium text-theme-text-secondary">Pod anti-affinity<HelpTip text="Keeps this Pod away from Pods with matching labels, such as spreading replicas across nodes for high availability. The topology key defines the spread scope (node, zone)." /></span><AffinityEditor rows={form.podAntiAffinity} onChange={(podAntiAffinity) => set({ podAntiAffinity })} what="pod anti-affinity" needsTopology presetAppKey={selectorKey} /></div>
               </>
             )}
             {kept?.tolerations ? (

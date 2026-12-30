@@ -156,7 +156,7 @@ func (g *gateway) authenticate(r *http.Request, allowPAT bool) (*pkgauth.User, *
 	}
 	if tokenHash != "" {
 		if err := g.sup.repo.TouchToken(tokenHash); err != nil {
-			debugf("[multicluster] token last-used update: %v", err)
+			debugf("[multicluster] token last-used update: %v user=%q", err, username)
 		}
 	}
 	return user, session
@@ -185,14 +185,14 @@ func (g *gateway) handleLoginCallback(w http.ResponseWriter, r *http.Request) {
 		if session == nil || session.User == nil || session.User.Username == "" {
 			return http.StatusBadGateway
 		}
-		sid := newGatewaySessionID(time.Now())
 		if err := g.recordSSOLogin(session.User); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return http.StatusForbidden
 			}
-			log.Printf("[multicluster] login persistence failed: %v", err)
+			log.Printf("[multicluster] login persistence failed: %v user=%q", err, session.User.Username)
 			return http.StatusServiceUnavailable
 		}
+		sid := newGatewaySessionID(time.Now())
 		user := &pkgauth.User{Username: session.User.Username}
 		for _, cookie := range pkgauth.CreateSessionCookie(user, sid, session.IDToken, g.secret, g.cookieTTL, secure) {
 			header.Add("Set-Cookie", cookie.String())

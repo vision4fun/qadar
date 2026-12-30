@@ -89,6 +89,131 @@ const costQueryPrefixes = [
   ['opencost-application'],
 ]
 
+const ackCostV2Docs = 'https://help.aliyun.com/zh/ack/ack-managed-and-ack-dedicated/user-guide/call-the-cost-v2-api-to-query-cost-data'
+const ackPrometheusDocs = 'https://help.aliyun.com/zh/ack/ack-managed-and-ack-dedicated/user-guide/horizontal-pod-scaling-based-on-prometheus-service-metrics-1#af83f7003a17r'
+
+interface CostPrometheusCheck {
+  status: 'not_installed' | 'check_failed' | 'no_cluster_config' | 'unverified' | 'match' | 'mismatch'
+  urlMismatch: boolean
+  authMismatch: boolean
+  requiresManualAuth: boolean
+  requiresApproval: boolean
+  canSync: boolean
+}
+
+export function GatewayCostPrometheusAction({ onSynced }: { onSynced: () => void }) {
+  const admin = useNodeLabelAdmin()
+  return admin ? <CostPrometheusCheckAction key={admin.cluster} cluster={admin.cluster} onSynced={onSynced} /> : null
+}
+
+function CostPrometheusCheckAction({ cluster, onSynced }: { cluster: string; onSynced: () => void }) {
+  const queryClient = useQueryClient()
+  const queryKey = ['gateway-cost-prometheus', cluster] as const
+  const endpoint = `/api/clusters/${encodeURIComponent(cluster)}/cost-prometheus`
+  const check = useQuery({
+    queryKey,
+    queryFn: async ({ signal }): Promise<CostPrometheusCheck> => {
+      const res = await fetch(endpoint, { credentials: 'same-origin', cache: 'no-store', signal })
+      if (!res.ok) throw new Error('ACK adapter check failed.')
+      return res.json()
+    },
+    staleTime: 60_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  })
+  const [confirmation, setConfirmation] = useState(false)
+  const titleId = useId()
+  const [busy, setBusy] = useState(false)
+  const [receipt, setReceipt] = useState('')
+  const [failure, setFailure] = useState('')
+  const data = check.data
+  const status = check.isError ? 'check_failed' : data?.status
+  const canSync = status === 'mismatch' && data?.canSync === true
+
+  async function sync() {
+    setBusy(true)
+    setFailure('')
+    try {
+      const response = await fetch(endpoint, { method: 'POST', credentials: 'same-origin' })
+      if (!response.ok) {
+        setFailure(response.status === 409 ? 'The configuration changed or this Helm layout cannot be synchronized safely.' : 'The ACK adapter update could not be confirmed. Check its Helm release before retrying.')
+        await check.refetch()
+        return
+      }
+      const result: { synced: boolean; costReady: boolean } = await response.json()
+      if (!result.synced) throw new Error()
+      setReceipt(result.costReady ? 'Configuration synchronized. ACK Cost V2 responded.' : 'Configuration synchronized. Cost data is not confirmed yet; check again after the adapter rolls out.')
+      await queryClient.invalidateQueries({ queryKey, refetchType: 'none' })
+      for (const key of costQueryPrefixes) void queryClient.invalidateQueries({ queryKey: key, refetchType: 'none' })
+      onSynced()
+    } catch {
+      setFailure('The ACK adapter update could not be confirmed. Check its Helm release before retrying.')
+    } finally {
+      setBusy(false)
+      setConfirmation(false)
+    }
+  }
+
+  if (!receipt && !failure && !status) return null
+  const needsConsoleSync = status === 'unverified' || (status === 'mismatch' && !canSync)
+  const showCostDocs = status === 'not_installed' || status === 'match'
+  return (
+    <div className="flex max-w-lg flex-col items-center gap-2 rounded-lg border border-theme-border px-4 py-3 text-center text-xs">
+      <span className="font-medium text-theme-text-primary">ACK cost adapter</span>
+      <div role="status" className="flex flex-col gap-1 text-theme-text-secondary">
+        {receipt || <>
+          {status === 'not_installed' && <span>To use ACK cost data, install ack-alibaba-cloud-metrics-adapter.</span>}
+          {status === 'check_failed' && <span>Could not check whether the adapter is installed. Check the gateway connection and cluster read permissions.</span>}
+          {status === 'no_cluster_config' && <span>The adapter is installed. Set the Prometheus URL in the Radar cluster settings before synchronizing.</span>}
+          {status === 'match' && <span>The Helm Prometheus settings match this cluster. Follow the guide to check whether Cost V2 is available.</span>}
+          {status === 'mismatch' && data && <>
+            <span>Synchronize the adapter’s Prometheus settings with this cluster.</span>
+            <div className="flex flex-wrap justify-center gap-x-2">
+              {data.urlMismatch && <span>Prometheus URL differs.</span>}
+              {data.authMismatch && <span>Authorization differs.</span>}
+              {data.requiresManualAuth && <span>Configure authentication in the ACK console.</span>}
+              {data.requiresApproval && <span>This cluster requires two-person approval; direct synchronization is disabled.</span>}
+            </div>
+          </>}
+          {needsConsoleSync && <span>Open Applications → Helm in the ACK console and update the adapter’s Prometheus settings to match this cluster.</span>}
+        </>}
+      </div>
+      {failure && <span role="alert" className="text-red-600 dark:text-red-400">{failure}</span>}
+      {!receipt && (
+        <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
+          {canSync ? (
+            <button type="button" className="btn-brand px-2.5 py-1.5 font-medium" disabled={busy || check.isFetching} onClick={() => setConfirmation(true)}>
+              Sync cluster configuration
+            </button>
+          ) : (
+            <>
+              {(showCostDocs || needsConsoleSync) && (
+                <a className="font-medium text-accent-text hover:underline" href={showCostDocs ? ackCostV2Docs : ackPrometheusDocs} target="_blank" rel="noopener noreferrer">
+                  {status === 'not_installed' ? 'View ACK installation guide' : showCostDocs ? 'View ACK Cost V2 guide' : 'View ACK Prometheus configuration guide'}
+                </a>
+              )}
+              <button type="button" className="text-accent-text hover:underline disabled:cursor-not-allowed disabled:text-theme-text-disabled" disabled={busy || check.isFetching} onClick={() => { void check.refetch() }}>Recheck adapter</button>
+            </>
+          )}
+        </div>
+      )}
+      {confirmation && (
+        <DialogPortal open onClose={() => { if (!busy) setConfirmation(false) }} className="w-full max-w-md p-4" ariaLabelledBy={titleId}>
+          <h3 id={titleId} className="text-base font-semibold text-theme-text-primary">Sync cluster configuration</h3>
+          <p className="mt-2 text-sm text-theme-text-secondary">Sync the adapter’s Prometheus URL and authentication with this cluster. The adapter may restart, temporarily affecting cost queries and autoscaling.</p>
+          <p className="mt-2 text-xs text-theme-text-secondary">If the cluster uses Authorization, the Helm chart stores it in the release record and the adapter’s startup arguments.</p>
+          {!canSync && !busy && <p className="mt-2 text-xs text-theme-text-secondary">The configuration changed or this Helm layout cannot be synchronized safely.</p>}
+          <div className="mt-4 flex justify-end gap-2">
+            <button type="button" className="rounded-md border border-theme-border px-3 py-1.5 text-xs" disabled={busy} onClick={() => setConfirmation(false)}>Cancel</button>
+            <button type="button" className="btn-brand px-3 py-1.5 text-xs font-medium" disabled={busy || check.isFetching || !canSync} onClick={() => { void sync() }}>{busy ? 'Syncing…' : 'Confirm sync'}</button>
+          </div>
+        </DialogPortal>
+      )}
+    </div>
+  )
+}
+
 export function GatewayCostWeightsAction() {
   const admin = useNodeLabelAdmin()
   if (!admin) return null

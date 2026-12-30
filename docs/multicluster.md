@@ -32,8 +32,8 @@ build.sh          ← 一键构建：前端补丁构建 → embed → 纯净 rad
   响应中注入 `"multiClusterGateway": true`（见 `gateway/proxy/capability.go`），
   前端据此显隐多集群 UI。直连子进程时行为与上游完全一致。
 
-- **没有配置文件**：启动选项全部是命令行参数，与 Radar 同概念的参数同名
-  （`--port`、`--listen-address`、`--auth-oidc-*`、`--auth-secret`）。
+- **启动选项以命令行参数为主**：与 Radar 同概念的参数同名
+  （`--port`、`--listen-address`、`--auth-oidc-*`、`--auth-secret`）；[阿里云全局凭据](#阿里云全局凭据)通过环境变量配置。
 - **集群配置存 PostgreSQL**：纳管/删除在运行时通过前端设置页完成，重启自动恢复。
 - **同一个数据库**存储控制面和 Timeline。每条纳管记录有独立且不可变的内部 ID；网关为它创建专属 schema，并给子进程配置仅指向该 schema 的 `search_path`。网关 PostgreSQL 账号须有创建并删除专属 schema 的权限。子进程重启或更换集群凭据不改变内部 ID、schema 或原始 kubeconfig context。
 
@@ -41,7 +41,7 @@ build.sh          ← 一键构建：前端补丁构建 → embed → 纯净 rad
 
 | 参数 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `--postgres-dsn` | **是**（或环境变量 `RADAR_TIMELINE_POSTGRES_DSN`） | 无 | 存集群配置 + 所有子进程 Timeline。不填直接报错退出 |
+| `--postgres-dsn` | 数据库必配，flag 可省略 | 无 | 存集群配置和各子进程 Timeline；支持[分项环境变量或完整 DSN](#postgresql-连接配置) |
 | `--auth-oidc-issuer` | 三选一 | 无 | OIDC Issuer，登录由网关统一持有；与 `--auth-dingtalk-*`、`--auth-feishu-*` 互斥 |
 | `--auth-oidc-client-id` | 三选一 | 无 | OIDC Client ID |
 | `--auth-oidc-client-secret` | 三选一 | 无 | OIDC Client Secret |
@@ -63,8 +63,25 @@ build.sh          ← 一键构建：前端补丁构建 → embed → 纯净 rad
 | `--no-sso-sync` | 否 | 关闭（即默认自动同步） | 停用登录期 SSO 自动同步：不再自动建项目、不再增删改 sso 来源成员关系；存量授权冻结不变，新用户仅注册进用户列表，等待管理员手动分配 |
 | `--dex-config <path>` | 否 | 无 | 生成注册了网关回调的 Dex 配置后退出（需同时传 OIDC 三件套；本地开发用） |
 
-> 本地开发的默认值不再硬编码在 Go 里：根目录 `run.sh` 负责填本地 Dex
-> 测试客户端与 PG DSN，改默认值编辑脚本或用同名环境变量覆盖即可。
+> 根目录 `run.sh` 提供本地 Dex 测试客户端与本地 PostgreSQL 的默认配置，
+> 可用环境变量覆盖。
+
+## PostgreSQL 连接配置
+
+无需手拼 DSN：可以按项注入环境变量，网关会对用户名、密码和库名做 URL 转义。
+
+| 环境变量 | 说明 |
+| --- | --- |
+| `RADAR_POSTGRES_HOST` | 必填，主机名或 IP，不含端口 |
+| `RADAR_POSTGRES_USER` | 必填，数据库用户名 |
+| `RADAR_POSTGRES_DATABASE` | 必填，数据库名 |
+| `RADAR_POSTGRES_PASSWORD` | 数据库密码，建议通过部署环境的 Secret 注入；不需要密码时可留空 |
+| `RADAR_POSTGRES_PORT` | 可选，默认 `5432` |
+| `RADAR_POSTGRES_SSLMODE` | 可选，默认 `require`；本地无 TLS 的测试库可设为 `disable` |
+
+优先级：**显式 `--postgres-dsn` > `RADAR_TIMELINE_POSTGRES_DSN` > 分项环境变量**。
+三种方式不混用；已有完整 DSN 的部署无需修改。`admins`、`projects` 和 `grants`
+离线命令也使用同一套配置，可以省略 `--postgres-dsn`。
 
 ## 本地开发
 
@@ -118,9 +135,11 @@ docker run -d --name radar-dev-dex \
 ./run.sh
 ```
 
-脚本默认填本地 Dex 三件套、PG DSN 与 `radar/radar` 路径，均可用环境变量覆盖
-（`PG_DSN`、`OIDC_ISSUER`、`OIDC_CLIENT_ID`、`OIDC_CLIENT_SECRET`、`PORT`、
-`PUBLIC_URL`、`RADAR_BIN`），额外参数原样透传。等价的手工写法：
+脚本默认填本地 Dex 三件套和 `radar/radar` 路径，可用 `OIDC_ISSUER`、
+`OIDC_CLIENT_ID`、`OIDC_CLIENT_SECRET`、`PORT`、`PUBLIC_URL`、`RADAR_BIN` 覆盖，
+额外参数原样透传。数据库支持上述三种方式；脚本的兼容别名 `PG_DSN` 在
+`RADAR_TIMELINE_POSTGRES_DSN` 未设置时作为完整 DSN 使用。都未配置时才使用本地测试库。
+默认配置的等价手工写法：
 
 ```bash
 ./bin/radar-multicluster \
@@ -484,8 +503,7 @@ DELETE /api/admins/<username>   # → 200 / 400 最后一名 / 404 不存在 / 4
 ./bin/radar-multicluster admins remove old-admin@example.com --postgres-dsn '...'
 ```
 
-- DSN 也可用环境变量 `RADAR_TIMELINE_POSTGRES_DSN` 提供；flag 放在
-  动作前后均可。
+- 也可通过[环境变量配置数据库](#postgresql-连接配置)；使用 flag 时可放在动作前后。
 - **信任边界**：能拿到 DSN 的人本就是运维意义上的最高权限者（会话
   密钥也存在同一库里），因此该子命令不新增任何 HTTP 攻击面。
 - **生效时机**：网关鉴权每请求查库，add/remove 对网关侧立即生效；
@@ -889,6 +907,91 @@ GET    /api/tokens              # 全量令牌（仅超管）
 DELETE /api/tokens/<id>         # 吊销任意用户令牌（仅超管）
 ```
 
+## 阿里云全局凭据
+
+网关可以用一个专用 RAM 用户的一对 AK/SK，为 ACR 企业版镜像选择、ACK Agent 和阿里云托管 Prometheus V2 提供默认凭据。只启用其中一项时，只授予该项需要的权限；为多个集群或账号做权限隔离时，使用页面上的独立凭据。独立凭据被云端拒绝时，不会用全局凭据重试。
+
+### 创建 RAM 用户和授权
+
+#### 推荐：通过 ROS 创建并授权（无需 CLI）
+
+1. 使用有权创建 ROS 资源栈、创建 RAM 用户和策略并授权的管理员身份登录目标阿里云账号。打开部署方提供的「在阿里云创建 Radar RAM 用户」链接；若尚未发布链接，可在 [ROS 控制台](https://ros.console.aliyun.com/cn-hangzhou/stacks/create?templateType=text)选择「输入模板」，导入 [Radar RAM 授权模板 v2](radar-ram-v2.ros.json) 的内容。
+2. 确认当前阿里云账号和专用 RAM 用户名（默认 `radar-gateway`，新建时若已占用则改用新名称），按需选择功能和范围，核对下表后提交创建：
+   - **ACR 企业版**：`disabled` 不授权；`selected` 指定实例，点「新增」逐条填写实例地域和实例 ID，支持跨地域，最多 20 条，不能为空或含通配符；`all` 授予当前账号所有地域的 ACR 实例查询权限。账号 ID 由 ROS 获取。若会在 Radar 手填仓库域名，可勾选对应选项省去 `cr:GetInstanceEndpoint`。这些选项只改变 RAM 权限，Radar 镜像选择器仍连接配置的一个实例。
+   - **Prometheus V2**：默认关闭。打开「Prometheus V2 指标读取（账号范围）」开关会附加读取系统策略，不限制实例。有实例隔离要求时请保持关闭；指定某个查询 URL 或改用另一对同样绑定全量策略的 AK/SK 都不会收窄云端权限。
+   - **ACK Agent**：按需启用，权限为账号范围。
+3. 资源栈创建成功后，从「输出」查看 RAM 用户名。到 RAM 控制台为该用户[创建一对 AccessKey](https://help.aliyun.com/zh/ram/user-guide/create-an-accesskey-pair)，立即将 Secret 存入部署用的密钥管理系统，再[配置网关环境变量](#配置环境变量和连接)。模板不会开通该用户的控制台登录，不会生成或输出 AK/SK，也不会创建 ACR 实例或其他业务资源。
+
+后续通过更新原 ROS 资源栈调整授权范围，不要删除仍在使用的授权栈。已使用 [v1 模板](radar-ram-v1.ros.json) 的资源栈不会自动升级。若要切换到 v2，在原资源栈上替换模板并保留原 RAM 用户名；将原 ACR 地域和实例 ID 作为 `selected` 的第一条，保持域名选项和 ACK Agent 设置；Prometheus V2 开关沿用原授权选择；只有确需账号范围读取时才打开。确认变更预览没有替换 RAM 用户、没有意外扩大或撤销授权，再提交。
+
+**部署方：发布一键授权入口（一次性）**
+
+不需要在 ROS 中预先注册模板。把模板放到 ROS 可读取的固定版本 OSS 对象或 HTTPS 地址（不要覆盖旧版本），再将 URL 编码后的地址放入 `templateUrl`。示例使用 `oss://your-bucket/radar/radar-ram-v2.ros.json?RegionId=cn-hangzhou`；请替换为实际 Bucket、对象和地域，并用目标账号验证能加载模板。链接不会为私有对象授予读权限；使用 OSS 的 HTTPS 对象 URL 时，按[跨域配置指引](https://help.aliyun.com/zh/ros/user-guide/configure-cors-for-a-template)设置访问。链接只打开预填页面，不会代为提交，也不应包含任何凭据。
+
+```text
+https://ros.console.aliyun.com/cn-hangzhou/stacks/create?templateType=url&templateUrl=oss%3A%2F%2Fyour-bucket%2Fradar%2Fradar-ram-v2.ros.json%3FRegionId%3Dcn-hangzhou&step=1&stackNamePrefix=radar-ram&disableRollback=false
+```
+
+#### 备选：在 RAM 控制台手动创建并授权
+
+1. 在 RAM 控制台创建专用 RAM 用户，选择 OpenAPI 调用访问，不使用阿里云主账号的 AccessKey。按下表给**同一个 RAM 用户**附加所需策略，再[创建一对 AccessKey](https://help.aliyun.com/zh/ram/user-guide/create-an-accesskey-pair)；创建后立即将 Secret 存入部署用的密钥管理系统。
+2. 使用 ACR 或 ACK Agent 时，创建并附加下面的自定义策略。替换 `REGION_ID`（例如 `cn-hangzhou`）、`ACCOUNT_ID`（阿里云账号 ID，不是 RAM 用户 ID）和 `ACR_INSTANCE_ID`（`cri-…`）。不使用某项功能就删除对应语句；ACR 已手填仓库域名时可删除 `cr:GetInstanceEndpoint` 语句。授权给多个实例时，将 `Resource` 改为数组并逐条填入对应地域和实例；确需授权所有实例时，目录查询和域名查询的资源分别可用 `acs:cr:*:ACCOUNT_ID:repository/*` 和 `acs:cr:*:ACCOUNT_ID:instance/*`。
+3. 使用 Prometheus V2 读取指标时，给该用户**另行附加** RAM 系统策略 [`AliyunPrometheusMetricReadAccess`](https://help.aliyun.com/zh/ram/developer-reference/aliyunprometheusmetricreadaccess)。策略名称不是 RAM Action，不能写进下方 JSON；两份策略用同一对 AK/SK，不需要 `AliyunCloudMonitorFullAccess`。
+
+| 集成 | 网关需要的权限 |
+| --- | --- |
+| [ACR 企业版](https://help.aliyun.com/zh/acr/user-guide/ram-authorization-information) | `cr:ListNamespace`、`cr:ListRepository`、`cr:ListRepositoryTag`；未手填仓库域名时另需 `cr:GetInstanceEndpoint`。不需要镜像拉取令牌、推送或删除权限。 |
+| [ACK Agent](https://help.aliyun.com/zh/ack/ack-agent/developer-reference/intelligent-dialogue-task-api-ref) | `cs:InvokeAgent`。该动作的 `Resource` 必须是 `*`，不能按集群 ID 限制；不需要另授 `AliyunCSAgentUserAccess`。 |
+| [Prometheus V2](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/http-api-address-instructions-1) | 按需附加系统策略 `AliyunPrometheusMetricReadAccess`（`Resource: "*"`，不限制实例，包含相关 CMS 和 SLS 读取动作）。模板不提供尚未验证的实例级 HTTP 查询授权。V1 实例 Token 不使用全局 AK/SK。 |
+
+```json
+{
+  "Version": "1",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["cr:ListNamespace", "cr:ListRepository", "cr:ListRepositoryTag"],
+      "Resource": "acs:cr:REGION_ID:ACCOUNT_ID:repository/ACR_INSTANCE_ID/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "cr:GetInstanceEndpoint",
+      "Resource": "acs:cr:REGION_ID:ACCOUNT_ID:instance/ACR_INSTANCE_ID"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "cs:InvokeAgent",
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+### 配置环境变量和连接
+
+1. 在主机上启动网关前，通过服务管理器（例如 systemd 的 `EnvironmentFile=`）或密钥管理工具，把下面两个变量注入网关进程。直接运行 `./run.sh` 时也可从调用者环境继承。以下是变量示例，值仅为占位符：
+
+   ```dotenv
+   RADAR_ALIYUN_ACCESS_KEY_ID=REPLACE_WITH_ACCESS_KEY_ID
+   RADAR_ALIYUN_ACCESS_KEY_SECRET=REPLACE_WITH_ACCESS_KEY_SECRET
+   ```
+2. 以网关超管身份配置各集成：
+
+   | 设置页 | 使用全局凭据 | 独立覆盖 |
+   | --- | --- | --- |
+   | Settings → Image registry | 填 ACR 地域、企业版实例 ID，鉴权模式选择「全局阿里云 AccessKey」。先测试再保存；试连只查命名空间，保存后再在镜像选择器里验证仓库和 Tag。 | 选择「独立 AccessKey（AK/SK）」并填写凭据。仅 AK ID 未变时可留空沿用已存 Secret。 |
+   | Settings → ACK Agent | 选择纳管集群，填 ACK 地域和集群 ID，鉴权模式选择「全局阿里云 AccessKey」，测试后保存。 | 选择「独立 AccessKey（AK/SK）」；凭据填写规则与 ACR 相同。 |
+   | Settings → Multi-Cluster → 纳管或编辑集群 | 关闭 Prometheus 自动发现，填写官方 HTTPS 查询根地址，选择 `Global Aliyun AccessKey`（全局阿里云 AccessKey）。 | 改选 `Aliyun AccessKey (AK/SK)` 并填写独立的一对密钥，或用 `Custom header` 配置实例 Token/独立请求头。 |
+
+ACR 和 ACK Agent 从独立凭据切换到全局凭据时，测试只使用当前选择，不修改已有配置；保存后才清除已存的独立凭据。
+
+全局 Prometheus 凭据仅支持以下阿里云官方 HTTPS 查询根地址：
+
+- ARMS：`https://<地域端点>.arms.aliyuncs.com[:9443]/api/v1/prometheus/...`，端口可省略，或显式填写 `443`、`9443`。
+- SLS（Prometheus V2）：`https://<项目>.<地域>.log.aliyuncs.com/prometheus/<项目>/<MetricStore>`，端口可省略，或显式填写 `443`；域名与路径里的项目名必须一致。
+
+不要添加查询参数、片段或 `/api/v1/query`；控制台若只提供 HTTP 内网地址，请获取官方 HTTPS 地址后再启用，不要把共享 AK/SK 填成自定义 Header。全局模式只保存集群的继承标记，网关运行时通过环境变量给对应 Radar 子进程传递鉴权头，不写入 Helm Release 或成本采集 Deployment；ACK 成本组件如需鉴权，请单独配置。
+
 ## 镜像仓库（阿里云 ACR 企业版）
 
 网关可全局对接一个阿里云容器镜像服务**企业版**实例，为镜像填写入口
@@ -904,10 +1007,9 @@ Set image 弹窗的每个 New image 输入框。交互为**级联 combobox**（A
 裁剪，下方空间不足自动翻到上方）。
 
 - **配置入口**：Settings → Image registry（独立设置页，仅超管）。
-  填地域（如 `cn-hangzhou`）、实例 ID（`cri-…`）、AccessKey ID/Secret；
-  可选覆盖镜像仓库域名（如 VPC 端点）。Secret 与 Prometheus 凭据同款
-  **只写不读**：永不回显，留空提交即保留已存值。存于 PG
-  `radar_mc_state` 的 `acr_config` 键（JSON）。
+  填地域（如 `cn-hangzhou`）、实例 ID（`cri-…`），可选覆盖镜像仓库域名（如 VPC 端点）。
+  鉴权模式选择「全局阿里云 AccessKey」时使用[全局凭据](#阿里云全局凭据)；选择「独立 AccessKey（AK/SK）」时，Secret **只写不读**，仅 AK ID 未变时可留空沿用旧值。
+  连接配置与独立覆盖存于 PG `radar_mc_state` 的 `acr_config` 键（JSON）。
 - **建议范围**：普通用户有且仅有——ACR 命名空间名等于调用者在本集群的
   项目名**且**命名空间默认仓库类型为 PUBLIC，其内仅列 PUBLIC 仓库；
   **超管浏览整个实例**：全部命名空间与仓库（含 PRIVATE）。每仓库取最新
@@ -927,9 +1029,9 @@ Set image 弹窗的每个 New image 输入框。交互为**级联 combobox**（A
 ```
 GET    /api/acr/config          # 连接视图（不含 secret）
 PUT    /api/acr/config          # {region,instanceId,accessKeyId,accessKeySecret,registryDomain}
-                                # secret 留空=保留已存值（首次必填）
+                                # 同一 AK ID 可保留已存 Secret；两项留空则继承全局
 DELETE /api/acr/config          # 移除连接
-POST   /api/acr/test            # 一次 ListNamespace 探活；失败 502 {error}
+POST   /api/acr/test            # 用当前表单做 ListNamespace 探活（不保存）；空请求体测已保存配置
 GET    /api/acr/namespaces?cluster=<name>
                                 # {configured,registry,namespaces:[…]}（实时）
 GET    /api/acr/repos?cluster=<name>&namespace=<ns>

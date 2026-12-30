@@ -59,8 +59,20 @@ func (s *pgStore) CreateToken(username, name string, expiresAt time.Time) (APITo
 	if !expiresAt.After(time.Now()) {
 		return APIToken{}, "", errors.New("token expiry must be in the future")
 	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return APIToken{}, "", err
+	}
+	defer tx.Rollback()
+	// 与删除用户串行化：身份不存在或已停用时不得签发令牌。
+	var active string
+	if err := tx.QueryRow(`SELECT username FROM radar_mc_users
+		WHERE username = $1 AND NOT disabled AND identity_groups IS NOT NULL
+		FOR UPDATE`, username).Scan(&active); err != nil {
+		return APIToken{}, "", err
+	}
 	var count int
-	if err := s.db.QueryRow(`SELECT count(*) FROM radar_mc_tokens WHERE username = $1`, username).Scan(&count); err != nil {
+	if err := tx.QueryRow(`SELECT count(*) FROM radar_mc_tokens WHERE username = $1`, username).Scan(&count); err != nil {
 		return APIToken{}, "", err
 	}
 	if count >= maxTokensPerUser {
@@ -71,12 +83,15 @@ func (s *pgStore) CreateToken(username, name string, expiresAt time.Time) (APITo
 		return APIToken{}, "", err
 	}
 	rec := APIToken{ID: id, Name: name, Username: username, ExpiresAt: &expiresAt}
-	err = s.db.QueryRow(
+	err = tx.QueryRow(
 		`INSERT INTO radar_mc_tokens (token_hash, id, username, name, expires_at)
 		 VALUES ($1, $2, $3, $4, $5) RETURNING created_at`,
 		hash, id, username, name, expiresAt,
 	).Scan(&rec.CreatedAt)
 	if err != nil {
+		return APIToken{}, "", err
+	}
+	if err := tx.Commit(); err != nil {
 		return APIToken{}, "", err
 	}
 	return rec, plaintext, nil

@@ -83,7 +83,7 @@ func main() {
 	stateDir := flag.String("state-dir", "", "Per-child state root: pinned kubeconfigs, private HOMEs, logs (default ~/.radar-multicluster)")
 	childPortBase := flag.Int("child-port-base", 9310, "First loopback port considered for children; allocated dynamically upward")
 	authSecret := flag.String("auth-secret", "", "HMAC key signing the gateway session cookie; empty = load or generate one in PostgreSQL (survives restarts)")
-	postgresDSN := flag.String("postgres-dsn", os.Getenv("RADAR_TIMELINE_POSTGRES_DSN"), "PostgreSQL DSN storing cluster membership and every child's timeline. Env: RADAR_TIMELINE_POSTGRES_DSN")
+	flag.String("postgres-dsn", "", postgresDSNFlagHelp)
 	oidcIssuer := flag.String("auth-oidc-issuer", "", "OIDC issuer URL (the gateway owns login; children never talk to the IdP)")
 	oidcClientID := flag.String("auth-oidc-client-id", "", "OIDC client ID")
 	oidcClientSecret := flag.String("auth-oidc-client-secret", "", "OIDC client secret")
@@ -108,7 +108,6 @@ func main() {
 		StateDir:       *stateDir,
 		AuthSecret:     *authSecret,
 		ChildPortBase:  *childPortBase,
-		PostgresDSN:    *postgresDSN,
 		SSOGroupPrefix: *ssoGroupPrefix,
 		NoSSOSync:      *noSSOSync,
 		OIDC: OIDCConfig{
@@ -143,10 +142,15 @@ func main() {
 		return
 	}
 
-	// Database is mandatory: explicit flag wins, then the environment. No
-	// silent fallback — a gateway without its store cannot persist clusters.
-	if cfg.PostgresDSN == "" {
-		log.Fatalf("[multicluster] --postgres-dsn is required (or RADAR_TIMELINE_POSTGRES_DSN); see docs/multicluster.md for a local docker PostgreSQL")
+	creds, err := loadAliyunCredentialsFromEnv()
+	if err != nil {
+		log.Fatalf("[multicluster] %v", err)
+	}
+	cfg.aliyun = creds
+
+	cfg.PostgresDSN, err = resolvePostgresDSN(flag.CommandLine)
+	if err != nil {
+		log.Fatalf("[multicluster] %v; see docs/multicluster.md", err)
 	}
 	store, err := openClusterStore(cfg.PostgresDSN)
 	if err != nil {

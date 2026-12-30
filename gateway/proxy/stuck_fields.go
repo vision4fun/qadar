@@ -376,13 +376,13 @@ func (g *gateway) completeStuckFieldUpdate(w http.ResponseWriter, r *http.Reques
 
 	rec := g.clusterRecord(c.name)
 	if rec == nil {
-		log.Printf("[multicluster] stuck-field removal skipped: no record for %s", c.name)
+		log.Printf("[multicluster] stuck-field removal skipped: no record for %s user=%q", c.name, r.Header.Get("X-Forwarded-User"))
 		writeCaptured(w, status, header, postBody)
 		return true
 	}
 	dyn, err := g.sup.dynamicClient(*rec)
 	if err != nil {
-		log.Printf("[multicluster] stuck-field removal client for %s: %v", c.name, err)
+		log.Printf("[multicluster] stuck-field removal client for %s: %v user=%q", c.name, err, r.Header.Get("X-Forwarded-User"))
 		writeCaptured(w, status, header, postBody)
 		return true
 	}
@@ -395,7 +395,7 @@ func (g *gateway) completeStuckFieldUpdate(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		// SSA already applied; the removal conflicted or was denied. Surface the
 		// applied state and log — the user can retry the edit.
-		log.Printf("[multicluster] stuck-field removal failed cluster=%s %s/%s/%s: %v", c.name, kind, ns, name, err)
+		log.Printf("[multicluster] stuck-field removal failed cluster=%s %s/%s/%s: %v user=%q", c.name, kind, ns, name, err, r.Header.Get("X-Forwarded-User"))
 		writeCaptured(w, status, header, postBody)
 		return true
 	}

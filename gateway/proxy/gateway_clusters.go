@@ -8,7 +8,6 @@ import (
 	"html"
 	"log"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 )
@@ -48,7 +47,7 @@ func (g *gateway) handleListClusters(w http.ResponseWriter, r *http.Request) {
 		}
 		rows, err := g.sup.managementStatus()
 		if err != nil {
-			log.Printf("[multicluster] load managed clusters: %v", err)
+			log.Printf("[multicluster] load managed clusters: %v user=%q", err, session.User.Username)
 			http.Error(w, "could not load managed clusters", http.StatusServiceUnavailable)
 			return
 		}
@@ -229,6 +228,7 @@ func (g *gateway) handleAddCluster(w http.ResponseWriter, r *http.Request) {
 		Context                 string            `json:"context"`
 		PrometheusURL           string            `json:"prometheusUrl"`
 		PrometheusHeader        string            `json:"prometheusHeader"`
+		PrometheusUseGlobalAK   bool              `json:"prometheusUseGlobalAK"`
 		PrometheusSingleCluster bool              `json:"prometheusSingleCluster"`
 		PrometheusClusterLabel  string            `json:"prometheusClusterLabel"`
 		Production              bool              `json:"production"`
@@ -252,6 +252,7 @@ func (g *gateway) handleAddCluster(w http.ResponseWriter, r *http.Request) {
 	rec := ClusterRecord{
 		Name: req.Name, Kubeconfig: req.Kubeconfig, Context: req.Context,
 		PrometheusURL: strings.TrimSpace(req.PrometheusURL), PrometheusHeader: strings.TrimSpace(req.PrometheusHeader),
+		PrometheusUseGlobalAK:   req.PrometheusUseGlobalAK,
 		PrometheusSingleCluster: req.PrometheusSingleCluster, PrometheusClusterLabel: strings.TrimSpace(req.PrometheusClusterLabel),
 		Production: req.Production, ConfirmPolicy: strings.TrimSpace(req.ConfirmPolicy),
 		OpsPSAExempt: req.OpsPSAExempt,
@@ -407,6 +408,7 @@ func (g *gateway) handleUpdateCluster(w http.ResponseWriter, r *http.Request, na
 		Context                 *string `json:"context"`
 		PrometheusURL           *string `json:"prometheusUrl"`
 		PrometheusHeader        *string `json:"prometheusHeader"`
+		PrometheusUseGlobalAK   *bool   `json:"prometheusUseGlobalAK"`
 		PrometheusSingleCluster *bool   `json:"prometheusSingleCluster"`
 		PrometheusClusterLabel  *string `json:"prometheusClusterLabel"`
 		Production              *bool   `json:"production"`
@@ -453,6 +455,12 @@ func (g *gateway) handleUpdateCluster(w http.ResponseWriter, r *http.Request, na
 	}
 	if req.PrometheusHeader != nil {
 		rec.PrometheusHeader = strings.TrimSpace(*req.PrometheusHeader)
+	}
+	if req.PrometheusUseGlobalAK != nil {
+		rec.PrometheusUseGlobalAK = *req.PrometheusUseGlobalAK
+	} else if (req.PrometheusURL != nil && rec.PrometheusURL == "") || (req.PrometheusHeader != nil && rec.PrometheusHeader != "") {
+		// 兼容旧客户端：关闭手填地址或显式设置 Header 都退出继承模式。
+		rec.PrometheusUseGlobalAK = false
 	}
 	if req.PrometheusSingleCluster != nil {
 		rec.PrometheusSingleCluster = *req.PrometheusSingleCluster
@@ -501,27 +509,27 @@ func (g *gateway) handleUpdateCluster(w http.ResponseWriter, r *http.Request, na
 // cookie is SameSite=Lax, so cross-site POSTs arrive without it and fail here
 // anyway.
 func (g *gateway) authorizedWrite(w http.ResponseWriter, r *http.Request) bool {
-	if origin := r.Header.Get("Origin"); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || u.Host != r.Host {
-			http.Error(w, "cross-origin request rejected", http.StatusForbidden)
-			return false
-		}
+	return g.authorizedAdmin(w, r) != ""
+}
+
+func (g *gateway) authorizedAdmin(w http.ResponseWriter, r *http.Request) string {
+	if !tokenSameOrigin(w, r) {
+		return ""
 	}
 	user := g.tokenSession(w, r)
 	if user == nil {
-		return false
+		return ""
 	}
 	isAdmin, err := g.sup.repo.IsAdmin(user.Username)
 	if err != nil {
 		http.Error(w, "admin check failed: "+err.Error(), http.StatusInternalServerError)
-		return false
+		return ""
 	}
 	if !isAdmin {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "super admin required"})
-		return false
+		return ""
 	}
-	return true
+	return user.Username
 }

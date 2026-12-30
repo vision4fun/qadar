@@ -188,13 +188,13 @@ func (g *gateway) injectACKCost(resp *http.Response) error {
 		restore()
 		return nil
 	}
+	username := resp.Request.Header.Get("X-Forwarded-User")
 	src, err := g.cachedACKSource(*rec)
 	if err != nil {
-		debugf("[multicluster] ACK cost probe %s: %v", cluster, err)
+		debugf("[multicluster] ACK cost probe %s: %v user=%q", cluster, err, username)
 		restore()
 		return nil
 	}
-	username := resp.Request.Header.Get("X-Forwarded-User")
 	admin, err := g.sup.repo.IsAdmin(username)
 	if err != nil {
 		restore() // fail closed: identity unresolved, keep the unavailable answer
@@ -236,7 +236,7 @@ func (g *gateway) injectACKCost(resp *http.Response) error {
 		// mixed-weight split prices per node; namespaces are summed locally.
 		ackResp, window, err := ackFetchWithFallback(ctx, src.fetch, map[string]string{"idle": "true"})
 		if err != nil {
-			log.Printf("[multicluster] ACK cost summary query %s: %v", cluster, err)
+			log.Printf("[multicluster] ACK cost summary query %s: %v user=%q", cluster, err, username)
 			restore()
 			return nil
 		}
@@ -250,26 +250,28 @@ func (g *gateway) injectACKCost(resp *http.Response) error {
 		}
 		ackResp, window, err := ackFetchWithFallback(ctx, src.fetch, map[string]string{"filter": ackFilterNamespace(ns)})
 		if err != nil {
-			log.Printf("[multicluster] ACK cost workloads query %s/%s: %v", cluster, ns, err)
+			log.Printf("[multicluster] ACK cost workloads query %s/%s: %v user=%q", cluster, ns, err, username)
 			restore()
 			return nil
 		}
 		mapped := ackMapWorkloads(ackResp, src.pricing, window, ns)
 		out, available = mapped, mapped.Available
 	case costSurfaceTrend:
-		rangeLabel, settings := ackTrendConfig(query.Get("range"))
+		rangeLabel, settings := ackTrendConfig(query.Get("range"), surface)
 		ackResp, err := src.fetch(ctx, map[string]string{"window": settings.queryWindow, "step": settings.step, "aggregate": "namespace"})
 		if err != nil {
-			log.Printf("[multicluster] ACK cost trend query %s: %v", cluster, err)
-			restore()
-			return nil
+			log.Printf("[multicluster] ACK cost trend query %s: %v user=%q", cluster, err, username)
+			out = &ackOverviewTrend{
+				CostTrendResponse: opencost.CostTrendResponse{Source: ackSourceLabel, Currency: ackCurrency, Range: rangeLabel, Reason: opencost.ReasonQueryError},
+				Step:              settings.step,
+			}
+			break
 		}
-		mapped := ackMapTrend(ackResp, rangeLabel, allowed)
-		out, available = mapped, mapped.Available
+		out = ackMapTrend(ackResp, rangeLabel, settings, allowed)
 	case costSurfaceNodes:
 		ackResp, window, err := ackFetchWithFallback(ctx, src.fetch, map[string]string{"aggregate": "node"})
 		if err != nil {
-			log.Printf("[multicluster] ACK cost nodes query %s: %v", cluster, err)
+			log.Printf("[multicluster] ACK cost nodes query %s: %v user=%q", cluster, err, username)
 			restore()
 			return nil
 		}
@@ -289,24 +291,24 @@ func (g *gateway) injectACKCost(resp *http.Response) error {
 	case costSurfaceWorkloadDetail:
 		ackResp, window, err := ackFetchWithFallback(ctx, src.fetch, map[string]string{"filter": ackFilterNamespace(namespace)})
 		if err != nil {
-			log.Printf("[multicluster] ACK cost workload query %s/%s: %v", cluster, namespace, err)
+			log.Printf("[multicluster] ACK cost workload query %s/%s: %v user=%q", cluster, namespace, err, username)
 			restore()
 			return nil
 		}
 		mapped := ackFocusWorkload(ackMapWorkloads(ackResp, src.pricing, window, namespace), kind, name)
 		out, available = mapped, mapped.Available
 	case costSurfaceWorkloadTrend:
-		rangeLabel, settings := ackTrendConfig(query.Get("range"))
+		rangeLabel, settings := ackTrendConfig(query.Get("range"), surface)
 		ackResp, err := src.fetch(ctx, map[string]string{"window": settings.queryWindow, "step": settings.step, "filter": ackFilterNamespace(namespace)})
 		if err != nil {
-			log.Printf("[multicluster] ACK cost workload trend query %s/%s: %v", cluster, namespace, err)
+			log.Printf("[multicluster] ACK cost workload trend query %s/%s: %v user=%q", cluster, namespace, err, username)
 			restore()
 			return nil
 		}
 		mapped := ackMapWorkloadTrend(ackResp, rangeLabel, kind, namespace, name)
 		out, available = mapped, mapped.Available
 	}
-	if !available {
+	if !available && surface != costSurfaceTrend {
 		// Nothing usable from ACK either: keep the child's original answer
 		// (its guidance text matches the cluster's actual configuration).
 		restore()

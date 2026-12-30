@@ -56,7 +56,8 @@ func (g *gateway) interceptHelmRepositoryWrite(w http.ResponseWriter, r *http.Re
 	if r.URL.Path != c.base+helmReposPath || (r.Method != http.MethodPost && r.Method != http.MethodDelete) {
 		return false
 	}
-	if !g.authorizedWrite(w, r) {
+	actor := g.authorizedAdmin(w, r)
+	if actor == "" {
 		return true
 	}
 	if !c.helmReposMu.TryLock() {
@@ -89,7 +90,7 @@ func (g *gateway) interceptHelmRepositoryWrite(w http.ResponseWriter, r *http.Re
 		repoURL.RawPath = strings.TrimRight(repoURL.RawPath, "/")
 		input.URL = repoURL.String()
 		// 先预检重名，避免为重复保存发起下载；提交时重新读文件。
-		if !g.checkHelmRepoMutation(w, c, config, cache, r, input, "") {
+		if !g.checkHelmRepoMutation(w, c, config, cache, r, input, "", actor) {
 			return true
 		}
 		client := g.helmIndexClient
@@ -98,14 +99,14 @@ func (g *gateway) interceptHelmRepositoryWrite(w http.ResponseWriter, r *http.Re
 		}
 		staged, err = stageHelmRepoIndex(r.Context(), client, input.URL)
 		if err != nil {
-			log.Printf("[multicluster] helm repo index cluster=%q name=%q: %v", c.name, input.Name, err)
+			log.Printf("[multicluster] helm repo index cluster=%q name=%q: %v user=%q", c.name, input.Name, err, actor)
 			writeHelmRepoError(w, http.StatusBadGateway, "Could not download a valid Helm repository index. Check the address and try again.")
 			return true
 		}
 		defer os.Remove(staged)
 	}
-	if g.checkHelmRepoMutation(w, c, config, cache, r, input, staged) {
-		log.Printf("[multicluster] helm repo %s cluster=%q name=%q", r.Method, c.name, input.Name)
+	if g.checkHelmRepoMutation(w, c, config, cache, r, input, staged, actor) {
+		log.Printf("[multicluster] helm repo %s cluster=%q name=%q user=%q", r.Method, c.name, input.Name, actor)
 		writeJSON(w, http.StatusOK, map[string]string{"name": input.Name})
 	}
 	return true
@@ -113,7 +114,7 @@ func (g *gateway) interceptHelmRepositoryWrite(w http.ResponseWriter, r *http.Re
 
 // 只有本地文件提交进生命周期锁，避免下载索引时阻塞纳管或集群移除。
 // POST 未带 staged 时只预检，不写入磁盘。
-func (g *gateway) checkHelmRepoMutation(w http.ResponseWriter, c *child, config, cache string, r *http.Request, input helmRepoMutation, staged string) bool {
+func (g *gateway) checkHelmRepoMutation(w http.ResponseWriter, c *child, config, cache string, r *http.Request, input helmRepoMutation, staged, actor string) bool {
 	g.sup.lifecycleMu.Lock()
 	defer g.sup.lifecycleMu.Unlock()
 	if r.Context().Err() != nil || c.removing.Load() || g.sup.find(c.name) != c {
@@ -125,7 +126,7 @@ func (g *gateway) checkHelmRepoMutation(w http.ResponseWriter, c *child, config,
 		f, err = repo.NewFile(), nil
 	}
 	if err != nil {
-		return reportHelmRepoStorageError(w, c, err)
+		return reportHelmRepoStorageError(w, c, err, actor)
 	}
 	index := filepath.Join(cache, helmpath.CacheIndexFile(input.Name))
 	if r.Method == http.MethodDelete {
@@ -140,11 +141,11 @@ func (g *gateway) checkHelmRepoMutation(w http.ResponseWriter, c *child, config,
 		}
 		f.Remove(input.Name)
 		if err := saveHelmRepoConfig(f, config); err != nil {
-			return reportHelmRepoStorageError(w, c, err)
+			return reportHelmRepoStorageError(w, c, err, actor)
 		}
 		for _, path := range []string{index, filepath.Join(cache, helmpath.CacheChartsFile(input.Name))} {
 			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				log.Printf("[multicluster] helm repo cache cleanup cluster=%q name=%q: %v", c.name, input.Name, err)
+				log.Printf("[multicluster] helm repo cache cleanup cluster=%q name=%q: %v user=%q", c.name, input.Name, err, actor)
 			}
 		}
 		return true
@@ -157,12 +158,12 @@ func (g *gateway) checkHelmRepoMutation(w http.ResponseWriter, c *child, config,
 		return true
 	}
 	if err := publishHelmRepoIndex(staged, index); err != nil {
-		return reportHelmRepoStorageError(w, c, err)
+		return reportHelmRepoStorageError(w, c, err, actor)
 	}
 	f.Update(&repo.Entry{Name: input.Name, URL: input.URL})
 	if err := saveHelmRepoConfig(f, config); err != nil {
 		_ = os.Remove(index)
-		return reportHelmRepoStorageError(w, c, err)
+		return reportHelmRepoStorageError(w, c, err, actor)
 	}
 	return true
 }
@@ -171,8 +172,8 @@ func writeHelmRepoError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]string{"error": message})
 }
 
-func reportHelmRepoStorageError(w http.ResponseWriter, c *child, err error) bool {
-	log.Printf("[multicluster] helm repo storage cluster=%q: %v", c.name, err)
+func reportHelmRepoStorageError(w http.ResponseWriter, c *child, err error, actor string) bool {
+	log.Printf("[multicluster] helm repo storage cluster=%q: %v user=%q", c.name, err, actor)
 	writeHelmRepoError(w, http.StatusInternalServerError, "Could not save Helm repository configuration.")
 	return false
 }

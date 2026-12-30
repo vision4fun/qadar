@@ -93,6 +93,10 @@ func signAcrV3(method, canonicalURI, host string, params map[string]string, ak, 
 		"x-acs-signature-nonce": nonce,
 		"x-acs-version":         params["Version"],
 	}
+	return signAlibabaOpenAPIV3(method, canonicalURI, canonicalQuery, headers, hashedPayload, ak, secret)
+}
+
+func signAlibabaOpenAPIV3(method, canonicalURI, canonicalQuery string, headers map[string]string, hashedPayload, ak, secret string) (authorization, canonicalRequest string) {
 	headerKeys := make([]string, 0, len(headers))
 	for k := range headers {
 		headerKeys = append(headerKeys, k)
@@ -161,6 +165,8 @@ func (c *acrClient) call(ctx context.Context, action string, params map[string]s
 	if err != nil {
 		return fmt.Errorf("acr %s: read response: %w", action, err)
 	}
+	// 上游鉴权错误可能包含请求中的 AccessKey ID，不能将其回显给页面。
+	redact := strings.NewReplacer(authorization, "[redacted]", c.cfg.AccessKeyID, "[redacted]", c.cfg.AccessKeySecret, "[redacted]")
 	if resp.StatusCode != http.StatusOK {
 		var e struct {
 			Code      string `json:"Code"`
@@ -169,7 +175,7 @@ func (c *acrClient) call(ctx context.Context, action string, params map[string]s
 		}
 		_ = json.Unmarshal(body, &e)
 		if e.Code != "" || e.Message != "" {
-			return fmt.Errorf("acr %s: %s: %s (request %s)", action, e.Code, e.Message, e.RequestId)
+			return fmt.Errorf("acr %s: %s (request %s)", action, redact.Replace(e.Code+": "+e.Message), redact.Replace(e.RequestId))
 		}
 		return fmt.Errorf("acr %s: http %d", action, resp.StatusCode)
 	}
@@ -181,7 +187,7 @@ func (c *acrClient) call(ctx context.Context, action string, params map[string]s
 	}
 	_ = json.Unmarshal(body, &probe)
 	if (probe.Code != "" && !strings.EqualFold(probe.Code, "success")) || (probe.IsSuccess != nil && !*probe.IsSuccess) {
-		return fmt.Errorf("acr %s: %s: %s", action, probe.Code, probe.Message)
+		return fmt.Errorf("acr %s: %s", action, redact.Replace(probe.Code+": "+probe.Message))
 	}
 	if out != nil {
 		if err := json.Unmarshal(body, out); err != nil {

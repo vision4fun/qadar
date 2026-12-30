@@ -16,7 +16,7 @@ import (
 //	multicluster admins add <username>
 //	multicluster admins remove <username>
 //
-// The only credential is --postgres-dsn (or RADAR_TIMELINE_POSTGRES_DSN):
+// The only credential is the PostgreSQL connection configuration:
 // the database is already the trust root of the gateway (it holds the
 // session secret), so whoever can reach it is the operator. This recovers
 // a gateway whose sole admin can no longer log in, without adding any
@@ -32,9 +32,9 @@ const adminsUsage = `usage: multicluster admins <list|add|remove|disable|enable>
   disable <username> deny login and new Cookie/PAT requests for any SSO account
   enable <username>  restore access for the account
 
-The DSN may also come from RADAR_TIMELINE_POSTGRES_DSN. A running gateway
-reconciles cluster-admin bindings automatically within seconds — no restart
-needed.`
+Database env: ` + postgresEnvHelp + `.
+A running gateway reconciles cluster-admin bindings automatically within seconds
+— no restart needed.`
 
 // runAdminsCommand parses the subcommand flags, opens the store and
 // dispatches. Kept separate from main so the flag set never collides with
@@ -42,15 +42,15 @@ needed.`
 func runAdminsCommand(args []string) error {
 	fs := flag.NewFlagSet("admins", flag.ContinueOnError)
 	fs.Usage = func() { fmt.Fprintln(fs.Output(), adminsUsage) }
-	dsn := fs.String("postgres-dsn", os.Getenv("RADAR_TIMELINE_POSTGRES_DSN"),
-		"PostgreSQL DSN of the gateway store. Env: RADAR_TIMELINE_POSTGRES_DSN")
+	fs.String("postgres-dsn", "", postgresDSNFlagHelp)
 	if err := fs.Parse(reorderAdminsArgs(args)); err != nil {
 		return err
 	}
-	if *dsn == "" {
-		return errors.New("--postgres-dsn is required (or RADAR_TIMELINE_POSTGRES_DSN)")
+	dsn, err := resolvePostgresDSN(fs)
+	if err != nil {
+		return err
 	}
-	store, err := openClusterStore(*dsn)
+	store, err := openClusterStore(dsn)
 	if err != nil {
 		return err
 	}

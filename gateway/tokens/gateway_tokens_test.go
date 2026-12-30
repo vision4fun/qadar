@@ -16,6 +16,9 @@ import (
 func (m *memRepo) CreateToken(username, name string, expiresAt time.Time) (APIToken, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, ok := m.identities[username]; !ok || m.disabled[username] {
+		return APIToken{}, "", sql.ErrNoRows
+	}
 	count := 0
 	for _, t := range m.tokens {
 		if t.rec.Username == username {

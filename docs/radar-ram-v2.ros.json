@@ -1,0 +1,150 @@
+{
+  "ROSTemplateFormatVersion": "2015-09-01",
+  "Description": "为 Radar 网关创建专用 RAM 用户并按需授权。不开放控制台登录，不创建 AccessKey。",
+  "Metadata": {
+    "ALIYUN::ROS::Interface": {
+      "ParameterGroups": [
+        {"Label": {"default": "专用 RAM 用户"}, "Parameters": ["RamUserName"]},
+        {"Label": {"default": "ACR 企业版镜像选择"}, "Parameters": ["AcrScope", "AcrInstances", "AcrManualRegistryDomain"]},
+        {"Label": {"default": "其他功能"}, "Parameters": ["EnableAckAgent", "EnablePrometheusV2"]}
+      ]
+    }
+  },
+  "Parameters": {
+    "RamUserName": {
+      "Type": "String",
+      "Label": "RAM 用户名",
+      "Description": "新建资源栈时使用当前阿里云账号中尚未占用的名称。仅可使用英文字母、数字或短划线。",
+      "Default": "radar-gateway",
+      "AllowedPattern": "^[A-Za-z0-9-]{1,64}$"
+    },
+    "AcrScope": {
+      "Type": "String",
+      "Label": "ACR 授权范围",
+      "Description": "disabled：不授权；selected：仅指定实例，可添加多条；all：当前账号所有地域的 ACR 实例，仅目录查询，不含拉取、推送和删除。",
+      "Default": "disabled",
+      "AllowedValues": ["disabled", "selected", "all"]
+    },
+    "AcrInstances": {
+      "Type": "Json",
+      "Label": "指定 ACR 企业版实例",
+      "Description": "按实例添加地域和 ID，可跨地域，最多 20 条。指定实例时不能留空，不接受通配符。",
+      "Default": [],
+      "AssociationProperty": "List[Parameters]",
+      "AssociationPropertyMetadata": {
+        "Visible": {"Condition": {"Fn::Equals": ["${AcrScope}", "selected"]}},
+        "Parameters": {
+          "region": {"Type": "String", "Label": "实例地域", "Required": true, "Placeholder": {"zh-cn": "例如 cn-hangzhou"}, "AllowedPattern": "^[a-z][a-z0-9-]{0,31}$"},
+          "instanceId": {"Type": "String", "Label": "实例 ID", "Required": true, "Placeholder": {"zh-cn": "例如 cri-abc123"}, "AllowedPattern": "^cri-[A-Za-z0-9]{1,60}$"}
+        },
+        "ListMetadata": {"ShowHeader": true, "ShowRemove": true, "ShowAddition": true, "Order": ["region", "instanceId"]}
+      }
+    },
+    "AcrManualRegistryDomain": {
+      "Type": "Boolean",
+      "Label": "将在 Radar 手动填写 ACR 仓库域名",
+      "Description": "选中后不会授予 cr:GetInstanceEndpoint；未选中时允许网关自动查询域名。",
+      "Default": false,
+      "AssociationPropertyMetadata": {"Visible": {"Condition": {"Fn::Not": {"Fn::Equals": ["${AcrScope}", "disabled"]}}}}
+    },
+    "EnableAckAgent": {
+      "Type": "Boolean",
+      "Label": "ACK Agent（账号范围）",
+      "Description": "cs:InvokeAgent 不支持按集群 ID 限制。",
+      "Default": false
+    },
+    "EnablePrometheusV2": {
+      "Type": "Boolean",
+      "Label": "Prometheus V2 指标读取（账号范围）",
+      "Description": "开启后附加 AliyunPrometheusMetricReadAccess。该系统策略的 Resource 为 *，不限制实例；关闭则不附加该策略。",
+      "Default": false
+    }
+  },
+  "Rules": {
+    "AtLeastOneIntegration": {
+      "Assertions": [
+        {
+          "Assert": {"Fn::Or": [
+            {"Fn::Equals": [{"Ref": "AcrScope"}, "selected"]},
+            {"Fn::Equals": [{"Ref": "AcrScope"}, "all"]},
+            {"Fn::Equals": [{"Ref": "EnableAckAgent"}, true]},
+            {"Fn::Equals": [{"Ref": "EnablePrometheusV2"}, true]}
+          ]},
+          "AssertDescription": "至少选择一项需要授权的功能。"
+        }
+      ]
+    },
+    "RequireSelectedAcrInstances": {
+      "RuleCondition": {"Fn::Equals": [{"Ref": "AcrScope"}, "selected"]},
+      "Assertions": [
+        {"Assert": {"Fn::Not": {"Fn::Equals": [{"Ref": "AcrInstances"}, []]}}, "AssertDescription": "选择指定实例时，至少添加一条 ACR 实例。"}
+      ]
+    }
+  },
+  "Conditions": {
+    "UseAcr": {"Fn::Or": [
+      {"Fn::Equals": [{"Ref": "AcrScope"}, "selected"]},
+      {"Fn::Equals": [{"Ref": "AcrScope"}, "all"]}
+    ]},
+    "UseAcrEndpointDiscovery": {"Fn::Equals": [{"Ref": "AcrManualRegistryDomain"}, false]},
+    "UseAckAgent": {"Fn::Equals": [{"Ref": "EnableAckAgent"}, true]},
+    "UsePrometheusV2": {"Fn::Equals": [{"Ref": "EnablePrometheusV2"}, true]},
+    "UseCustomPolicy": {"Fn::Or": ["UseAcr", "UseAckAgent"]}
+  },
+  "Resources": {
+    "RadarRamUser": {
+      "Type": "ALIYUN::RAM::User",
+      "Properties": {
+        "UserName": {"Ref": "RamUserName"},
+        "Comments": "Radar 网关专用，由 ROS 管理。"
+      }
+    },
+    "RadarIntegrationPolicy": {
+      "Type": "ALIYUN::RAM::ManagedPolicy",
+      "Condition": "UseCustomPolicy",
+      "Properties": {
+        "PolicyName": {"Fn::Sub": "${RamUserName}-integrations"},
+        "Description": "Radar 网关所选的 ACR 和 ACK Agent 权限。",
+        "IgnoreExisting": false,
+        "Users": [{"Fn::GetAtt": ["RadarRamUser", "UserName"]}],
+        "PolicyDocument": {
+          "Version": "1",
+          "Statement": {
+            "Fn::ListMerge": [
+              {"Fn::If": ["UseAcr", {"Fn::Jq": [
+                "All",
+                "def check($re): type == \"string\" and test($re); def allow($actions; $resources): {Effect: \"Allow\", Action: $actions, Resource: $resources}; . as $cfg | (if .scope == \"all\" then [{region:\"*\",instanceId:\"*\"}] elif .scope == \"selected\" then .instances | if type != \"array\" or length < 1 or length > 20 then error(\"Select 1 to 20 ACR instances\") elif any(.[]; (.region | check(\"^[a-z][a-z0-9-]{0,31}\\\\z\") | not) or (.instanceId | check(\"^cri-[A-Za-z0-9]{1,60}\\\\z\") | not)) then error(\"Invalid ACR region or instance ID\") else . end else error(\"Invalid ACR scope\") end) as $targets | def arns($kind; $suffix): [$targets[] | \"acs:cr:\\(.region):\\($cfg.account):\\($kind)/\\(.instanceId)\\($suffix)\"] | unique; allow([\"cr:ListNamespace\", \"cr:ListRepository\", \"cr:ListRepositoryTag\"]; arns(\"repository\"; if $cfg.scope == \"all\" then \"\" else \"/*\" end)), (if $cfg.discoverEndpoint then allow([\"cr:GetInstanceEndpoint\"]; arns(\"instance\"; \"\")) else empty end)",
+                {
+                  "scope": {"Ref": "AcrScope"},
+                  "instances": {"Ref": "AcrInstances"},
+                  "account": {"Ref": "ALIYUN::TenantId"},
+                  "discoverEndpoint": {"Fn::If": ["UseAcrEndpointDiscovery", true, false]}
+                }
+              ]}, []]},
+              {"Fn::If": ["UseAckAgent", [{
+                "Effect": "Allow",
+                "Action": ["cs:InvokeAgent"],
+                "Resource": ["*"]
+              }], []]}
+            ]
+          }
+        }
+      }
+    },
+    "RadarPrometheusPolicyAttachment": {
+      "Type": "ALIYUN::RAM::AttachPolicyToUser",
+      "Condition": "UsePrometheusV2",
+      "Properties": {
+        "PolicyType": "System",
+        "PolicyName": "AliyunPrometheusMetricReadAccess",
+        "UserName": {"Fn::GetAtt": ["RadarRamUser", "UserName"]}
+      }
+    }
+  },
+  "Outputs": {
+    "RamUserName": {
+      "Description": "在 RAM 控制台为此用户创建 AccessKey。",
+      "Value": {"Fn::GetAtt": ["RadarRamUser", "UserName"]}
+    }
+  }
+}

@@ -16,7 +16,7 @@ import { useConnection } from '@radar-web/context/ConnectionContext'
 import { CreateResourceDialog } from '@radar-web/components/shared/CreateResourceDialog'
 import type { SelectedResource } from '@radar-web/types'
 import { Field, SectionCard, TextField } from './deploymentFields'
-import { matchWorkloadService, podTemplate, workloadPodLabels } from './SetServiceAction'
+import { matchWorkloadService, podTemplate, workloadPodLabels, workloadTrafficServices } from './SetServiceAction'
 import { useWorkloadTarget } from './workloadTarget'
 
 const MINI = 'w-full rounded-md border border-theme-border bg-theme-base px-2 py-1 text-xs text-theme-text-primary'
@@ -230,7 +230,8 @@ export function SetCanaryAction({ data, namespace, name, onOpenResource }: {
   const eligible = Boolean(podTemplate(target)) && !data?.metadata?.deletionTimestamp && !target?.metadata?.deletionTimestamp
   const services = useResources<any>('services', namespace, undefined, { enabled: eligible })
   const ingresses = useResources<any>('ingresses', namespace, 'networking.k8s.io', { enabled: eligible })
-  const service = eligible ? matchWorkloadService(services.data ?? [], podLabels) : undefined
+  const trafficServices = workloadTrafficServices(services.data ?? [], target)
+  const service = eligible ? matchWorkloadService(trafficServices, podLabels) : undefined
   // 已路由到该工作负载 Service 的灰度 Ingress 即本次要编辑的对象（可能 match/weight 各一条）。
   const existing = eligible && service
     ? (ingresses.data ?? []).filter((ing: any) => isCanaryIng(ing) && ingServices(ing).includes(service.metadata?.name))
@@ -250,7 +251,7 @@ export function SetCanaryAction({ data, namespace, name, onOpenResource }: {
       <SetCanaryDialog
         namespace={namespace}
         workloadName={target?.metadata?.name ?? name}
-        services={services.data ?? []}
+        services={trafficServices}
         service={service}
         ingresses={ingresses.data ?? []}
         existing={existing}

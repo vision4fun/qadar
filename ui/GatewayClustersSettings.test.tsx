@@ -308,6 +308,22 @@ describe('GatewayClustersSettings', () => {
     expect(body.prometheusSecretKey).toBeUndefined()
   })
 
+  it('adopts with only the global Prometheus credential selector', async () => {
+    stubFetch()
+    await render()
+    await openAdoptForm()
+    await toggleSwitch(prometheusSwitch)
+    await type(inputByPlaceholder('prod-eu'), 'beta')
+    await type(kubeconfigInput(), 'kind: Config')
+    const url = 'https://cn-hangzhou.arms.aliyuncs.com:9443/api/v1/prometheus/fixture'
+    await type(inputByPlaceholder('http://prometheus-server.monitoring:80'), url)
+    await selectMode('global')
+    expect(container.querySelector('[placeholder="AccessKey Secret"]')).toBeNull()
+    await click('Adopt cluster')
+    const body = JSON.parse(calls.find(c => c.method === 'POST')?.body ?? '{}')
+    expect(body).toMatchObject({ prometheusUrl: url, prometheusUseGlobalAK: true, prometheusHeader: '' })
+  })
+
   it('refuses an incomplete aliyun pair before calling the API', async () => {
     stubFetch()
     await render()
@@ -319,7 +335,7 @@ describe('GatewayClustersSettings', () => {
     await selectMode('aliyun')
     await type(inputByPlaceholder('LTAI…'), 'LTAI-test-ak')
     await click('Adopt cluster')
-    expect(container.textContent).toContain('Enter both AccessKey ID and AccessKey Secret, or leave both empty.')
+    expect(container.textContent).toContain('Enter both AccessKey ID and AccessKey Secret.')
     expect(calls.some((c) => c.method === 'POST')).toBe(false)
   })
 

@@ -84,20 +84,29 @@ func (g *gateway) serveAcrAPI(w http.ResponseWriter, r *http.Request) {
 
 // acrConfigView is what the settings page may see — never the secret.
 type acrConfigView struct {
-	Configured     bool   `json:"configured"`
-	Region         string `json:"region,omitempty"`
-	InstanceID     string `json:"instanceId,omitempty"`
-	AccessKeyID    string `json:"accessKeyId,omitempty"`
-	RegistryDomain string `json:"registryDomain,omitempty"`
+	Configured      bool   `json:"configured"`
+	GlobalAvailable bool   `json:"globalAvailable"`
+	Region          string `json:"region,omitempty"`
+	InstanceID      string `json:"instanceId,omitempty"`
+	AccessKeyID     string `json:"accessKeyId,omitempty"`
+	RegistryDomain  string `json:"registryDomain,omitempty"`
 }
 
-func viewAcrConfig(cfg acrConfig) acrConfigView {
+func (g *gateway) effectiveAcrConfig(cfg acrConfig) acrConfig {
+	if cfg.AccessKeyID == "" && cfg.AccessKeySecret == "" {
+		cfg.AccessKeyID, cfg.AccessKeySecret = g.sup.cfg.aliyun.AccessKeyID, g.sup.cfg.aliyun.AccessKeySecret
+	}
+	return cfg
+}
+
+func (g *gateway) viewAcrConfig(cfg acrConfig) acrConfigView {
 	return acrConfigView{
-		Configured:     cfg.complete(),
-		Region:         cfg.Region,
-		InstanceID:     cfg.InstanceID,
-		AccessKeyID:    cfg.AccessKeyID,
-		RegistryDomain: cfg.RegistryDomain,
+		Configured:      g.effectiveAcrConfig(cfg).complete(),
+		GlobalAvailable: g.sup.cfg.aliyun.available(),
+		Region:          cfg.Region,
+		InstanceID:      cfg.InstanceID,
+		AccessKeyID:     cfg.AccessKeyID,
+		RegistryDomain:  cfg.RegistryDomain,
 	}
 }
 
@@ -110,7 +119,7 @@ func (g *gateway) handleGetAcrConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, viewAcrConfig(cfg))
+	writeJSON(w, http.StatusOK, g.viewAcrConfig(cfg))
 }
 
 // acrConfigRequest is the connection form shared by PUT /config and
@@ -123,9 +132,7 @@ type acrConfigRequest struct {
 	RegistryDomain  string `json:"registryDomain"`
 }
 
-// parseAcrConfig validates the submitted form. An empty accessKeySecret
-// keeps the stored one (the UI never reads it back); with nothing stored
-// yet it is required.
+// 两项留空表示继承；仅在保留原 AccessKey ID 时才复用已存 Secret。
 func (g *gateway) parseAcrConfig(w http.ResponseWriter, req acrConfigRequest) (acrConfig, bool) {
 	cfg := acrConfig{
 		Region:          strings.TrimSpace(req.Region),
@@ -138,12 +145,19 @@ func (g *gateway) parseAcrConfig(w http.ResponseWriter, req acrConfigRequest) (a
 		http.Error(w, "region must be an Aliyun region id like cn-hangzhou", http.StatusBadRequest)
 		return cfg, false
 	}
-	if cfg.InstanceID == "" || cfg.AccessKeyID == "" {
-		http.Error(w, "instanceId and accessKeyId are required", http.StatusBadRequest)
+	if cfg.InstanceID == "" {
+		http.Error(w, "instanceId is required", http.StatusBadRequest)
 		return cfg, false
 	}
 	if cfg.RegistryDomain != "" && !acrDomainRE.MatchString(cfg.RegistryDomain) {
 		http.Error(w, "registryDomain must be a bare hostname (no scheme or path)", http.StatusBadRequest)
+		return cfg, false
+	}
+	if cfg.AccessKeyID == "" {
+		if cfg.AccessKeySecret == "" && g.sup.cfg.aliyun.available() {
+			return cfg, true
+		}
+		http.Error(w, "Enter an AccessKey ID and secret, or leave both empty to use the global AccessKey.", http.StatusBadRequest)
 		return cfg, false
 	}
 	if cfg.AccessKeySecret == "" {
@@ -152,7 +166,7 @@ func (g *gateway) parseAcrConfig(w http.ResponseWriter, req acrConfigRequest) (a
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return cfg, false
 		}
-		if prev.AccessKeySecret == "" {
+		if prev.AccessKeyID != cfg.AccessKeyID || prev.AccessKeySecret == "" {
 			http.Error(w, "accessKeySecret is required", http.StatusBadRequest)
 			return cfg, false
 		}
@@ -179,7 +193,7 @@ func (g *gateway) handlePutAcrConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, viewAcrConfig(cfg))
+	writeJSON(w, http.StatusOK, g.viewAcrConfig(cfg))
 }
 
 func (g *gateway) handleDeleteAcrConfig(w http.ResponseWriter, r *http.Request) {
@@ -212,7 +226,7 @@ func (g *gateway) handleAcrTest(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		if !cfg.complete() {
+		if !g.effectiveAcrConfig(cfg).complete() {
 			http.Error(w, "ACR is not configured", http.StatusBadRequest)
 			return
 		}
@@ -230,7 +244,7 @@ func (g *gateway) handleAcrTest(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if err := g.acrClient(cfg).ping(ctx); err != nil {
+	if err := g.acrClient(g.effectiveAcrConfig(cfg)).ping(ctx); err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
@@ -301,7 +315,7 @@ func (g *gateway) acrPickerScope(w http.ResponseWriter, r *http.Request) (acrPic
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return acc, false
 	}
-	acc.cfg = cfg
+	acc.cfg = g.effectiveAcrConfig(cfg)
 	isAdmin, err := g.sup.repo.IsAdmin(user.Username)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

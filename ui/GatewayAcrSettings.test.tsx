@@ -13,26 +13,33 @@ let client: QueryClient
 let calls: { url: string; method: string; body?: string }[]
 
 // 配置 API 在网关根路径；secret 永不回显（GET 视图无 accessKeySecret）。
-function stubFetch(opts: { configured?: boolean; testFails?: boolean } = {}) {
-  const configured = opts.configured ?? true
+function stubFetch(opts: { configured?: boolean; testFails?: boolean; globalAvailable?: boolean; inherit?: boolean } = {}) {
+  const globalAvailable = opts.globalAvailable ?? false
+  let current: { configured: boolean; globalAvailable: boolean; region?: string; instanceId?: string; accessKeyId?: string; registryDomain?: string } =
+    opts.configured === false ? { configured: false, globalAvailable } : {
+      configured: !opts.inherit || globalAvailable, globalAvailable, region: 'cn-hangzhou',
+      instanceId: 'cri-test123', accessKeyId: opts.inherit ? undefined : 'LTAI-test',
+    }
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
       const method = init?.method ?? 'GET'
       calls.push({ url, method, body: init?.body as string | undefined })
       if (url === '/api/acr/config' && method === 'GET') {
-        return Response.json(configured
-          ? { configured: true, region: 'cn-hangzhou', instanceId: 'cri-test123', accessKeyId: 'LTAI-test' }
-          : { configured: false })
+        return Response.json(current)
       }
       if (url === '/api/acr/config' && method === 'PUT') {
         const body = JSON.parse(init?.body as string) as Record<string, string>
-        return Response.json({
-          configured: true, region: body.region, instanceId: body.instanceId,
-          accessKeyId: body.accessKeyId, registryDomain: body.registryDomain || undefined,
-        })
+        current = {
+          configured: true, globalAvailable, region: body.region, instanceId: body.instanceId,
+          accessKeyId: body.accessKeyId || undefined, registryDomain: body.registryDomain || undefined,
+        }
+        return Response.json(current)
       }
-      if (url === '/api/acr/config' && method === 'DELETE') return Response.json({ removed: true })
+      if (url === '/api/acr/config' && method === 'DELETE') {
+        current = { configured: false, globalAvailable }
+        return Response.json({ removed: true })
+      }
       if (url === '/api/acr/test' && method === 'POST') {
         return opts.testFails
           ? Response.json({ error: 'NoPrivilege: the AccessKey is not authorized' }, { status: 502 })
@@ -92,6 +99,18 @@ function button(label: string): HTMLButtonElement {
 async function click(label: string) {
   await act(async () => button(label).click())
   await act(async () => { await new Promise((r) => setTimeout(r, 10)) })
+}
+
+function modeSelect() {
+  return container.querySelector('select') as HTMLSelectElement
+}
+
+async function selectMode(value: 'global' | 'local') {
+  await act(async () => {
+    const select = modeSelect()
+    select.value = value
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
 }
 
 describe('GatewayAcrSettings', () => {
@@ -177,6 +196,41 @@ describe('GatewayAcrSettings', () => {
     await click('Remove')
     expect(calls.some(c => c.url === '/api/acr/config' && c.method === 'DELETE')).toBe(true)
     expect(container.textContent).toContain('ACR connection removed.')
+  })
+
+  it('tests a draft global selection without sending or overwriting the independent key', async () => {
+    stubFetch({ globalAvailable: true })
+    await render()
+    expect(modeSelect().value).toBe('local')
+    await act(async () => setInput('ACR AccessKey Secret', 'fixture-draft-secret'))
+    await selectMode('global')
+    expect(container.querySelector('[aria-label="ACR AccessKey Secret"]')).toBeNull()
+    expect(container.textContent).toContain('removes the stored independent credential')
+    await click('Test connection')
+    const request = calls.find(c => c.method === 'POST')
+    expect(JSON.parse(request!.body!)).toMatchObject({ accessKeyId: '', accessKeySecret: '' })
+    expect(calls.some(c => c.method === 'PUT')).toBe(false)
+    await selectMode('local')
+    expect(input('ACR AccessKey ID').value).toBe('LTAI-test')
+    expect(input('ACR AccessKey Secret').value).toBe('fixture-draft-secret')
+    await selectMode('global')
+    await click('Save')
+    const put = calls.find(c => c.method === 'PUT')
+    expect(JSON.parse(put!.body!)).toMatchObject({ accessKeyId: '', accessKeySecret: '' })
+    expect(modeSelect().value).toBe('global')
+    await selectMode('local')
+    expect(input('ACR AccessKey ID').value).toBe('')
+    expect(input('ACR AccessKey Secret').value).toBe('')
+    expect(button('Save').disabled).toBe(true)
+  })
+
+  it('keeps a stored global selection visible if the startup credential is missing', async () => {
+    stubFetch({ inherit: true })
+    await render()
+    expect(modeSelect().value).toBe('global')
+    expect(container.textContent).toContain('No global Aliyun AccessKey is configured on the gateway.')
+    expect(button('Test connection').disabled).toBe(true)
+    expect(button('Save').disabled).toBe(true)
   })
 
   it('allows testing a first-time form before anything is saved', async () => {

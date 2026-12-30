@@ -3,7 +3,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { GatewayCostWeightsAction, weightsSourceLabel } from './GatewayCostWeightsAction'
+import { GatewayCostPrometheusAction, GatewayCostWeightsAction, weightsSourceLabel } from './GatewayCostWeightsAction'
 
 vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
 
@@ -113,6 +113,104 @@ function setSliderValue(value: number) {
 async function openDialog() {
   await click(buttonByText('Cost weights')!)
 }
+
+describe('ACK 成本空态配置检查', () => {
+  async function mountDiagnostic(onSynced = vi.fn()) {
+    await act(async () => {
+      root.render(<QueryClientProvider client={client}><GatewayCostPrometheusAction onSynced={onSynced} /></QueryClientProvider>)
+    })
+    await tick()
+  }
+
+  it('普通用户不发诊断请求', async () => {
+    const request = vi.fn()
+    vi.stubGlobal('fetch', request)
+    adminFlag = false
+    await mountDiagnostic()
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('未安装时给出 ACK 官方指引，安装后可重新检查', async () => {
+    const request = vi.fn(async () => Response.json({ status: 'unverified' }))
+      .mockResolvedValueOnce(Response.json({ status: 'not_installed' }))
+    vi.stubGlobal('fetch', request)
+    await mountDiagnostic()
+    expect(container.textContent).toContain('install ack-alibaba-cloud-metrics-adapter')
+    const guide = container.querySelector('a')
+    expect(guide?.textContent).toBe('View ACK installation guide')
+    expect(guide?.href).toBe('https://help.aliyun.com/zh/ack/ack-managed-and-ack-dedicated/user-guide/call-the-cost-v2-api-to-query-cost-data')
+    expect(buttonByText('Sync cluster configuration')).toBeUndefined()
+
+    await click(buttonByText('Recheck adapter')!)
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(container.textContent).toContain('Open Applications → Helm in the ACK console')
+    expect(container.querySelector('a')?.textContent).toBe('View ACK Prometheus configuration guide')
+    expect(buttonByText('Sync cluster configuration')).toBeUndefined()
+  })
+
+  it.each([
+    ['读取适配器失败', () => Response.json({ status: 'check_failed' })],
+    ['诊断请求失败', () => new Response(null, { status: 502 })],
+  ])('%s时不提示安装或同步', async (_name, response) => {
+    vi.stubGlobal('fetch', vi.fn(async () => response()))
+    await mountDiagnostic()
+    expect(container.textContent).toContain('Could not check whether the adapter is installed.')
+    expect(container.querySelector('a')).toBeNull()
+    expect(buttonByText('Recheck adapter')).toBeDefined()
+    expect(buttonByText('Sync cluster configuration')).toBeUndefined()
+  })
+
+  it('已安装但 Radar 缺少 Prometheus URL 时提示先补配置', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'no_cluster_config' })))
+    await mountDiagnostic()
+    expect(container.textContent).toContain('Set the Prometheus URL in the Radar cluster settings before synchronizing.')
+    expect(buttonByText('Sync cluster configuration')).toBeUndefined()
+  })
+
+  it('配置一致但仍无成本数据时引导检查 Cost V2，不提示重复同步', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'match' })))
+    await mountDiagnostic()
+    expect(container.textContent).toContain('The Helm Prometheus settings match this cluster.')
+    expect(container.querySelector('a')?.textContent).toBe('View ACK Cost V2 guide')
+    expect(buttonByText('Sync cluster configuration')).toBeUndefined()
+  })
+
+  it('鉴权值无法自动同步时保留 ACK 控制台指引', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'mismatch', authMismatch: true, requiresManualAuth: true })))
+    await mountDiagnostic()
+    expect(container.textContent).toContain('Authorization differs.')
+    expect(container.textContent).toContain('Configure authentication in the ACK console.')
+    expect(buttonByText('Sync cluster configuration')).toBeUndefined()
+  })
+
+  it('需要双人审批时不显示直接同步按钮', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'mismatch', urlMismatch: true, authMismatch: true, requiresApproval: true })))
+    await mountDiagnostic()
+    expect(container.textContent).toContain('This cluster requires two-person approval')
+    expect(buttonByText('Sync cluster configuration')).toBeUndefined()
+  })
+
+  it('URL 和鉴权有差异时都可同步，确认后发送空 POST', async () => {
+    const onSynced = vi.fn()
+    const endpoint = '/api/clusters/alpha/cost-prometheus'
+    const request = vi.fn(async (_url: string, init?: RequestInit) => init?.method === 'POST'
+      ? Response.json({ synced: true, costReady: false })
+      : Response.json({ status: 'mismatch', urlMismatch: true, authMismatch: true, canSync: true }))
+    vi.stubGlobal('fetch', request)
+    await mountDiagnostic(onSynced)
+    expect(request.mock.calls.map(([url]) => url)).toEqual([endpoint])
+    expect(container.textContent).toContain('Authorization differs.')
+    expect(container.textContent).not.toContain('Open Applications → Helm')
+    await click(buttonByText('Sync cluster configuration')!)
+    expect(document.body.textContent).toContain('the Helm chart stores it in the release record')
+    expect(request).toHaveBeenCalledTimes(1)
+    await click(buttonByText('Confirm sync')!)
+    expect(request).toHaveBeenLastCalledWith(endpoint, { method: 'POST', credentials: 'same-origin' })
+    expect(container.textContent).toContain('Cost data is not confirmed yet')
+    expect(buttonByText('Sync cluster configuration')).toBeUndefined()
+    expect(onSynced).toHaveBeenCalledTimes(1)
+  })
+})
 
 describe('GatewayCostWeightsAction', () => {
   it('renders nothing outside the gateway form, for non-admins, or without a /c/<name> basename', async () => {

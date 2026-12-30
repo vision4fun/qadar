@@ -13,6 +13,7 @@ interface GatewayCluster {
   context?: string
   prometheusUrl?: string
   prometheusAuth?: boolean
+  prometheusUseGlobalAK?: boolean
   prometheusSingleCluster?: boolean
   prometheusClusterLabel?: string
   production?: boolean
@@ -33,7 +34,7 @@ async function fetchClusters(managed: boolean): Promise<GatewayCluster[]> {
 
 async function addCluster(input: {
   name: string; kubeconfig: string; context: string
-  prometheusUrl?: string; prometheusHeader?: string
+  prometheusUrl?: string; prometheusHeader?: string; prometheusUseGlobalAK?: boolean
   prometheusSingleCluster?: boolean; prometheusClusterLabel?: string
   production?: boolean; confirmPolicy?: string
   opsPsaExempt?: boolean
@@ -54,7 +55,7 @@ async function addCluster(input: {
 // edited. The kubeconfig is required: an empty value keeps it, never clears.
 async function updateCluster(name: string, input: {
   kubeconfig?: string
-  prometheusUrl: string; prometheusHeader?: string
+  prometheusUrl: string; prometheusHeader?: string; prometheusUseGlobalAK?: boolean
   prometheusSingleCluster?: boolean; prometheusClusterLabel?: string
   production?: boolean; confirmPolicy?: string
   opsPsaExempt?: boolean
@@ -116,19 +117,20 @@ const inputClass =
   'placeholder:text-theme-text-disabled focus:border-skyhook-500 focus:outline-none'
 
 // Auth mode picker shared by the adopt form and the per-cluster edit panel.
-// Purely a frontend convenience: aliyun mode derives "Basic base64(ak:sk)"
-// in the browser and sends the same opaque prometheusHeader as custom mode —
-// the backend never sees AK/SK or the mode itself.
-function AuthModeSelect({ value, onChange }: { value: 'custom' | 'aliyun'; onChange: (m: 'custom' | 'aliyun') => void }) {
+type PrometheusAuthMode = 'custom' | 'aliyun' | 'global'
+
+// 独立 AK/SK 仍在浏览器编码；全局模式只提交一个选择，不提交密钥。
+function AuthModeSelect({ value, onChange }: { value: PrometheusAuthMode; onChange: (m: PrometheusAuthMode) => void }) {
   return (
     <select
       className={inputClass}
       value={value}
-      onChange={e => onChange(e.target.value as 'custom' | 'aliyun')}
+      onChange={e => onChange(e.target.value as PrometheusAuthMode)}
       aria-label="Authentication mode"
     >
       <option value="custom">Custom header</option>
       <option value="aliyun">Aliyun AccessKey (AK/SK)</option>
+      <option value="global">Global Aliyun AccessKey</option>
     </select>
   )
 }
@@ -246,7 +248,7 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
   const [context, setContext] = useState('')
   const [promAuto, setPromAuto] = useState(true)
   const [promUrl, setPromUrl] = useState('')
-  const [promMode, setPromMode] = useState<'custom' | 'aliyun'>('custom')
+  const [promMode, setPromMode] = useState<PrometheusAuthMode>('custom')
   const [promHeader, setPromHeader] = useState('')
   const [promAK, setPromAK] = useState('')
   const [promSK, setPromSK] = useState('')
@@ -280,7 +282,7 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
   const [editKubeconfig, setEditKubeconfig] = useState('')
   const [editAuto, setEditAuto] = useState(true)
   const [editUrl, setEditUrl] = useState('')
-  const [editMode, setEditMode] = useState<'custom' | 'aliyun'>('custom')
+  const [editMode, setEditMode] = useState<PrometheusAuthMode>('custom')
   const [editHeader, setEditHeader] = useState('')
   const [editAK, setEditAK] = useState('')
   const [editSK, setEditSK] = useState('')
@@ -321,12 +323,13 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
       return
     }
     if (!promAuto && promMode === 'aliyun' && (!ak || !sk)) {
-      setFormError('Enter both AccessKey ID and AccessKey Secret, or leave both empty.')
+      setFormError('Enter both AccessKey ID and AccessKey Secret.')
       return
     }
     // The AK/SK → Basic derivation happens here, in the browser; the API
     // only ever receives the finished header value.
-    const header = !promAuto && promMode === 'aliyun' && ak && sk ? aliyunBasicHeader(ak, sk) : promAuto ? '' : promHeader.trim()
+    const useGlobal = !promAuto && promMode === 'global'
+    const header = promAuto || useGlobal ? '' : promMode === 'aliyun' ? aliyunBasicHeader(ak, sk) : promHeader.trim()
     // Trust assertions ride along only when set — the default (automatic
     // matching) keeps the minimal POST payload.
     const scope = !promAuto && (adoptSingleCluster || adoptClusterLabel.trim())
@@ -337,13 +340,14 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
       await addCluster({
         name: name.trim(), kubeconfig, context: context.trim(),
         prometheusUrl: url, prometheusHeader: header,
+        ...(useGlobal ? { prometheusUseGlobalAK: true } : {}),
         ...scope,
         production: adoptProduction,
         confirmPolicy: adoptProduction ? adoptPolicy : '',
         opsPsaExempt: !adoptOpsPsaGate,
         params: adoptParams,
       })
-      setName(''); setKubeconfig(''); setContext(''); setPromAuto(true); setPromUrl(''); setPromHeader(''); setPromAK(''); setPromSK('')
+      setName(''); setKubeconfig(''); setContext(''); setPromAuto(true); setPromUrl(''); setPromMode('custom'); setPromHeader(''); setPromAK(''); setPromSK('')
       setAdoptSingleCluster(false); setAdoptClusterLabel('')
       setAdoptProduction(false); setAdoptPolicy('confirm'); setAdoptParams({})
       setAdoptOpsPsaGate(true)
@@ -362,7 +366,7 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
     setEditKubeconfig('')
     setEditAuto(!c.prometheusUrl)
     setEditUrl(c.prometheusUrl ?? '')
-    setEditMode('custom')
+    setEditMode(c.prometheusUseGlobalAK ? 'global' : 'custom')
     setEditHeader('')
     setEditAK('')
     setEditSK('')
@@ -430,14 +434,19 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
     }
     // Overwrite wholesale or keep: a typed pair/header replaces the stored
     // credential, empty inputs keep it, the checkbox clears it.
-    const replacement = editMode === 'aliyun' && ak && sk
-      ? aliyunBasicHeader(ak, sk)
-      : editHeader.trim()
+    const useGlobal = editMode === 'global'
+    const replacement = editMode === 'aliyun' ? (ak && sk ? aliyunBasicHeader(ak, sk) : '') : editHeader.trim()
+    const auth = useGlobal
+      ? (current?.prometheusUseGlobalAK ? {} : { prometheusUseGlobalAK: true, prometheusHeader: '' })
+      : {
+          ...(current?.prometheusUseGlobalAK ? { prometheusUseGlobalAK: false } : {}),
+          ...(editClearAuth ? { prometheusHeader: '' } : replacement ? { prometheusHeader: replacement } : {}),
+        }
     setBusy(true)
     try {
       await updateCluster(clusterName, {
         prometheusUrl: url,
-        ...(editClearAuth ? { prometheusHeader: '' } : replacement ? { prometheusHeader: replacement } : {}),
+        ...auth,
         ...scope,
         ...kc,
         ...protection,
@@ -638,7 +647,9 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
                         <span className="mb-1 block text-xs text-theme-text-secondary">Authentication mode</span>
                         <AuthModeSelect value={editMode} onChange={setEditMode} />
                       </label>
-                      {editMode === 'aliyun' ? (
+                      {editMode === 'global' ? (
+                        <p className="text-xs text-theme-text-secondary">Uses the gateway startup credential. An official Aliyun Prometheus HTTPS API URL is required.</p>
+                      ) : editMode === 'aliyun' ? (
                         <div className="grid gap-3 sm:grid-cols-2">
                           <label className="block">
                             <span className="mb-1 block text-xs text-theme-text-secondary">AccessKey ID</span>
@@ -653,7 +664,7 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
                           </label>
                           <label className="block">
                             <span className="mb-1 block text-xs text-theme-text-secondary">
-                              AccessKey Secret {c.prometheusAuth && '(a credential is stored — leave empty to keep it)'}
+                              AccessKey Secret {c.prometheusAuth && !c.prometheusUseGlobalAK && '(a credential is stored — leave empty to keep it)'}
                             </span>
                             <input
                               className={inputClass}
@@ -669,7 +680,7 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
                       ) : (
                         <label className="block">
                           <span className="mb-1 block text-xs text-theme-text-secondary">
-                            Authorization header value {c.prometheusAuth && '(a credential is stored — leave empty to keep it)'}
+                            Authorization header value {c.prometheusAuth && !c.prometheusUseGlobalAK && '(a credential is stored — leave empty to keep it)'}
                           </span>
                           <input
                             className={inputClass}
@@ -682,7 +693,7 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
                           />
                         </label>
                       )}
-                      {c.prometheusAuth && (
+                      {editMode !== 'global' && c.prometheusAuth && !c.prometheusUseGlobalAK && (
                         <label className="flex items-center gap-1.5 text-xs text-theme-text-secondary">
                           <input
                             type="checkbox"
@@ -828,7 +839,9 @@ export function GatewayClustersSettings({ active }: { active: boolean }) {
                   <AuthModeSelect value={promMode} onChange={setPromMode} />
                 </label>
               </div>
-              {promMode === 'aliyun' ? (
+              {promMode === 'global' ? (
+                <p className="text-xs text-theme-text-secondary">Uses the gateway startup credential. An official Aliyun Prometheus HTTPS API URL is required.</p>
+              ) : promMode === 'aliyun' ? (
                 <div className="grid gap-3 sm:grid-cols-2">
                   <label className="block">
                     <span className="mb-1 block text-xs text-theme-text-secondary">AccessKey ID</span>

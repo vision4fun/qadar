@@ -19,6 +19,7 @@ let calls: { url: string; method: string; body?: string }[]
 // any cluster base path — projects are cluster-scoped, fetched verbatim from
 // '/api/clusters/<cluster>/projects'.
 function stubFetch(admin = true) {
+  let deletedBob = false
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
@@ -54,6 +55,10 @@ function stubFetch(admin = true) {
       if (url === '/api/clusters/alpha/projects/team-a/namespaces/shop' && method === 'DELETE') return Response.json({ removed: 'shop' })
       if (url === '/api/clusters/alpha/namespaces' && method === 'GET') return Response.json({ namespaces: ['logs', 'shop', 'web'] })
       if (url === '/api/clusters/beta/namespaces' && method === 'GET') return Response.json({ namespaces: ['beta-ns'] })
+      if (url === '/api/users/bob%40example.com' && method === 'DELETE') {
+        deletedBob = true
+        return Response.json({ removed: 'bob@example.com' })
+      }
       if (url === '/api/users' && method === 'GET') {
         return Response.json({ users: [
           { username: 'alice@example.com', admin: true, grants: [] },
@@ -62,7 +67,7 @@ function stubFetch(admin = true) {
             { cluster: 'alpha', namespace: 'logs', role: 'ops', gated: true },
             { cluster: 'beta', namespace: 'web', role: 'readonly' },
           ] },
-        ] })
+        ].filter(user => !deletedBob || user.username !== 'bob@example.com') })
       }
       if (url === '/api/users/carol%40example.com/namespaces' && method === 'GET') {
         return Response.json({ namespaces: [{ cluster: 'alpha', namespace: 'logs', role: 'readonly' }] })
@@ -216,6 +221,25 @@ describe('GatewayOpsPendingBanner', () => {
 })
 
 describe('GatewayAccessSettings', () => {
+  it('confirms local user deletion, keeps SSO separate, and removes the user row', async () => {
+    stubFetch()
+    await render()
+    expect(container.querySelector('[aria-label="Delete user alice@example.com"]')).toBeNull()
+    await clickAria('Delete user bob@example.com')
+    expect(container.textContent).toContain('Radar will register them again')
+    expect(calls.some(call => call.method === 'DELETE')).toBe(false)
+    await click('Cancel')
+    expect(calls.some(call => call.method === 'DELETE')).toBe(false)
+    await clickAria('Delete user bob@example.com')
+    await click('Delete user')
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    expect(calls.filter(call => call.method === 'DELETE')).toEqual([
+      { method: 'DELETE', url: '/api/users/bob%40example.com', body: undefined },
+    ])
+    expect(container.querySelector('[aria-label="Select user bob@example.com"]')).toBeNull()
+    expect(container.querySelector('[aria-label="Select user carol@example.com"]')).not.toBeNull()
+  })
+
   it('lists projects from the selected cluster API', async () => {
     stubFetch()
     await render()

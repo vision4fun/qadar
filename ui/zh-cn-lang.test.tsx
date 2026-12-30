@@ -124,6 +124,19 @@ describe('l10n language toggle', () => {
     expect(document.getElementById('revoke')?.getAttribute('aria-label')).toBe('撤销用户命名空间授权 alpha/logs')
   })
 
+  it('translates the certificate request and missing cert-manager prompt', () => {
+    const dictSrc = fs.readFileSync(path.resolve(here, '../l10n/zh-cn.dict.js'), 'utf8')
+    ;(window as unknown as { eval: (s: string) => void }).eval(dictSrc)
+    document.body.innerHTML = '<main><button>Request Let’s Encrypt certificate</button>' +
+      '<select aria-label="ACME challenge"><option>DNS-01 · Public or private ALB</option></select>' +
+      '<p>Certificate API not found. Ask your administrator to install cert-manager in this cluster.</p></main>'
+    bootRuntime()
+    expect(document.querySelector('main button')?.textContent).toBe('一键Let’s Encrypt(免费)')
+    expect(document.querySelector('main option')?.textContent).toBe('DNS-01 · 公网或私网 ALB')
+    expect(document.querySelector('main select')?.getAttribute('aria-label')).toBe('ACME 验证方式')
+    expect(document.querySelector('main p')?.textContent).toBe('未发现 Certificate API。请联系管理员在当前集群安装 cert-manager。')
+  })
+
   it('translates the user’s pending ops notice without changing namespace names', () => {
     const dictSrc = fs.readFileSync(path.resolve(here, '../l10n/zh-cn.dict.js'), 'utf8')
     ;(window as unknown as { eval: (s: string) => void }).eval(dictSrc)
@@ -136,6 +149,14 @@ describe('l10n language toggle', () => {
     expect(notice?.textContent).toContain('受影响的命名空间：')
     expect(notice?.textContent).toContain('这些授权目前按只读处理。请联系集群管理员启用 PodSecurity baseline 或 restricted 防护。')
     expect(notice?.querySelector('code')?.textContent).toBe('ops')
+  })
+
+  it('translates the ACK cost trend aggregation interval', () => {
+    const dictSrc = fs.readFileSync(path.resolve(here, '../l10n/zh-cn.dict.js'), 'utf8')
+    ;(window as unknown as { eval: (s: string) => void }).eval(dictSrc)
+    document.body.innerHTML = '<main><p>ACK namespace cost (CNY/hr) · 12h buckets</p></main>'
+    bootRuntime()
+    expect(document.querySelector('main p')?.textContent).toBe('ACK 命名空间成本（CNY/小时） · 每 12 小时聚合')
   })
 
   it('preserves millicores in separate CPU text nodes but translates explicit durations', () => {

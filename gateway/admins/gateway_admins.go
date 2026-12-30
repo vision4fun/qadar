@@ -53,7 +53,8 @@ func (g *gateway) handleListAdmins(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *gateway) handleAddAdmin(w http.ResponseWriter, r *http.Request) {
-	if !g.authorizedWrite(w, r) {
+	actor := g.authorizedAdmin(w, r)
+	if actor == "" {
 		return
 	}
 	var req struct {
@@ -78,14 +79,15 @@ func (g *gateway) handleAddAdmin(w http.ResponseWriter, r *http.Request) {
 	}
 	// Grant the new admin cluster-admin in every adopted cluster (background).
 	g.sup.requestRBACReconcile()
-	log.Printf("[multicluster] super admin added: %s", name)
+	log.Printf("[multicluster] super admin added: %s user=%q", name, actor)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(map[string]string{"username": name})
 }
 
 func (g *gateway) handleRemoveAdmin(w http.ResponseWriter, r *http.Request, rawName string) {
-	if !g.authorizedWrite(w, r) {
+	actor := g.authorizedAdmin(w, r)
+	if actor == "" {
 		return
 	}
 	name, err := url.PathUnescape(rawName)
@@ -106,7 +108,7 @@ func (g *gateway) handleRemoveAdmin(w http.ResponseWriter, r *http.Request, rawN
 	}
 	// Revoke the removed admin's cluster-admin everywhere (background).
 	g.sup.requestRBACReconcile()
-	log.Printf("[multicluster] super admin removed: %s", name)
+	log.Printf("[multicluster] super admin removed: %s user=%q", name, actor)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{"removed": name})
 }

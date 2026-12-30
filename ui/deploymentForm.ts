@@ -1,4 +1,4 @@
-// Pure form model for the guided Deployment wizard (ACK-console style):
+// 引导式工作负载表单模型（ACK 控制台风格）：
 // types, defaults, per-step validation and manifest generation. No React in
 // here so the whole form→YAML mapping stays unit-testable without a DOM.
 // Vendor-only surfaces from the reference console (SLS log collection,
@@ -30,8 +30,11 @@ export interface Probe {
   timeout: string
   failure: string
 }
-export type VolumeType = 'emptyDir' | 'hostPath' | 'pvc'
-export interface VolumeRow { type: VolumeType; name: string; source: string; mountPath: string; subPath: string }
+export type VolumeType = 'emptyDir' | 'hostPath' | 'pvc' | 'claimTemplate'
+export interface VolumeRow { type: VolumeType; name: string; source: string; mountPath: string; subPath: string; storageGiB?: string }
+export const APP_WORKLOADS = { Deployment: 'deployments', StatefulSet: 'statefulsets', DaemonSet: 'daemonsets' } as const
+export type AppWorkloadKind = keyof typeof APP_WORKLOADS
+export type FormWorkloadKind = AppWorkloadKind | 'Rollout'
 export type AffinityMode = 'required' | 'preferred'
 export type MatchOperator = 'In' | 'NotIn' | 'Exists' | 'DoesNotExist'
 export interface AffinityCondition { key: string; operator: MatchOperator; values: string }
@@ -77,6 +80,12 @@ export interface DeploymentForm {
   appGroup: string
   namespace: string
   replicas: string
+  governingServiceMode: 'create' | 'existing'
+  governingServiceName: string
+  updateStrategy: '' | 'RollingUpdate' | 'OnDelete'
+  partition: string
+  daemonMaxUnavailable: string
+  podManagementPolicy: 'OrderedReady' | 'Parallel'
   labels: Kv[]
   annotations: Kv[]
   containers: ContainerForm[]
@@ -119,6 +128,8 @@ export const defaultForm = (namespace: string): DeploymentForm => ({
   appGroup: '',
   namespace,
   replicas: '2',
+  governingServiceMode: 'create', governingServiceName: '',
+  updateStrategy: '', partition: '', daemonMaxUnavailable: '1', podManagementPolicy: 'OrderedReady',
   labels: [], annotations: [],
   containers: [defaultContainer(0)],
   strategy: false, strategyType: 'RollingUpdate', maxSurge: '25%', maxUnavailable: '25%', minReadySeconds: '',
@@ -225,7 +236,16 @@ function affinityIssue(rows: AffinityRow[], what: string, needsTopology: boolean
   return undefined
 }
 
-export function stepIssue(form: DeploymentForm, step: 1 | 2 | 3): string | undefined {
+export function appSelectorKey(kind: AppWorkloadKind): string {
+  return kind === 'Deployment' ? 'app' : `radar.skyhook.io/${APP_WORKLOADS[kind]}`
+}
+
+export function governingServiceName(form: DeploymentForm): string {
+  const name = form.name.trim().slice(0, 54).replace(/-+$/, '')
+  return form.governingServiceName.trim() || (form.governingServiceMode === 'create' && name ? `headless-${name}` : '')
+}
+
+export function stepIssue(form: DeploymentForm, step: 1 | 2 | 3, kind: FormWorkloadKind = 'Deployment', creating = true): string | undefined {
   if (step === 1) {
     const name = form.name.trim()
     if (!name) return 'Enter a name for the application.'
@@ -235,7 +255,19 @@ export function stepIssue(form: DeploymentForm, step: 1 | 2 | 3): string | undef
     if (!namespace) return 'Choose a namespace.'
     const nsCheck = validateRFC1123Label(namespace)
     if (!nsCheck.valid) return nsCheck.error
-    if (!isWhole(form.replicas)) return 'Replicas must be a whole number (0 or more).'
+    if (kind !== 'DaemonSet' && !isWhole(form.replicas)) return 'Replicas must be a whole number (0 or more).'
+    if (creating && kind === 'StatefulSet') {
+      const serviceName = governingServiceName(form)
+      if (!serviceName) return 'Enter the name of the existing headless Service.'
+      const serviceCheck = validateRFC1123Label(serviceName)
+      if (!serviceCheck.valid) return serviceCheck.error
+    }
+    if (creating && kind !== 'Deployment' && kind !== 'Rollout') {
+      const key = appSelectorKey(kind)
+      if ([form.labels, form.podLabels].some((rows) => rows.some((row) => row.key.trim() === key && row.value !== name))) {
+        return 'The generated workload selector label must keep the application name as its value.'
+      }
+    }
     const group = form.appGroup.trim()
     if (group && !/^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$/.test(group)) {
       return 'Application group must be 1–63 characters: letters, digits, hyphens, underscores or dots, starting and ending with a letter or digit.'
@@ -243,6 +275,7 @@ export function stepIssue(form: DeploymentForm, step: 1 | 2 | 3): string | undef
     return kvIssue(form.labels, 'label') ?? kvIssue(form.annotations, 'annotation')
   }
   if (step === 2) {
+    const volumes = new Map<string, VolumeRow>()
     for (const container of form.containers) {
       const label = `Container "${container.name.trim() || '?'}"`
       if (!container.name.trim()) return 'Every container needs a name.'
@@ -285,13 +318,34 @@ export function stepIssue(form: DeploymentForm, step: 1 | 2 | 3): string | undef
       for (const row of container.volumes) {
         const issue = volumeIssue(row)
         if (issue) return `${label}: ${issue}`
+        if (row.type === 'claimTemplate') {
+          if (kind !== 'StatefulSet' || !creating) return 'Per-Pod claims can only be configured when creating a StatefulSet.'
+          if (!row.storageGiB || !isWhole(row.storageGiB) || !isPositive(row.storageGiB)) return 'Per-Pod claim size must be a positive whole number of GiB.'
+        }
+        const previous = volumes.get(row.name.trim())
+        if (previous && (previous.type === 'claimTemplate' || row.type === 'claimTemplate') &&
+          (previous.type !== row.type || previous.storageGiB?.trim() !== row.storageGiB?.trim() || previous.source.trim() !== row.source.trim())) {
+          return 'Volumes with the same per-Pod claim name must use the same claim settings.'
+        }
+        volumes.set(row.name.trim(), row)
       }
     }
+    if (!form.containers.some((c) => !c.init)) return 'Add at least one regular container.'
     const names = form.containers.map((c) => c.name.trim())
     if (new Set(names).size !== names.length) return 'Container names must be unique.'
     return undefined
   }
-  if (form.strategy && form.strategyType === 'RollingUpdate') {
+  if (creating && kind === 'StatefulSet' && form.updateStrategy === 'RollingUpdate' && form.partition.trim() && !isWhole(form.partition)) {
+    return 'Partition must be a whole number (0 or more).'
+  }
+  if (creating && kind === 'DaemonSet' && form.updateStrategy === 'RollingUpdate') {
+    const unavailable = form.daemonMaxUnavailable.trim()
+    const count = Number(unavailable.replace(/%$/, ''))
+    if (!isIntOrPercent(unavailable) || count < 1 || (unavailable.endsWith('%') && count > 100)) {
+      return 'DaemonSet max unavailable must be a positive integer or a percentage from 1% to 100%.'
+    }
+  }
+  if (kind === 'Deployment' && form.strategy && form.strategyType === 'RollingUpdate') {
     if (!isIntOrPercent(form.maxSurge)) return 'Max surge must be a number or percentage (e.g. 1 or 25%).'
     if (!isIntOrPercent(form.maxUnavailable)) return 'Max unavailable must be a number or percentage (e.g. 0 or 25%).'
   }
@@ -308,8 +362,8 @@ export function stepIssue(form: DeploymentForm, step: 1 | 2 | 3): string | undef
     ?? undefined
 }
 
-export const formIssue = (form: DeploymentForm): string | undefined =>
-  stepIssue(form, 1) ?? stepIssue(form, 2) ?? stepIssue(form, 3)
+export const formIssue = (form: DeploymentForm, kind: FormWorkloadKind = 'Deployment', creating = true): string | undefined =>
+  stepIssue(form, 1, kind, creating) ?? stepIssue(form, 2, kind, creating) ?? stepIssue(form, 3, kind, creating)
 
 // ── manifest generation ─────────────────────────────────────────────────────
 
@@ -441,32 +495,50 @@ function buildAffinity(form: DeploymentForm): Record<string, unknown> | undefine
   return Object.keys(affinity).length ? affinity : undefined
 }
 
-function buildDeployment(form: DeploymentForm): Record<string, unknown> {
+function buildWorkload(form: DeploymentForm, kind: AppWorkloadKind): Record<string, unknown> {
   const name = form.name.trim()
   const namespace = form.namespace.trim()
+  const selector = { [appSelectorKey(kind)]: name }
   // The app group stamps the recommended name label on both the Deployment and
   // its Pods so Radar groups same-group workloads in this namespace as one app.
   // Selector stays derived from the name; manual labels keep the final say.
   const groupLabel = form.appGroup.trim() ? { 'app.kubernetes.io/name': form.appGroup.trim() } : {}
-  const labels = { app: name, ...groupLabel, ...kvMap(form.labels) }
+  const labels = { ...selector, ...groupLabel, ...kvMap(form.labels) }
   const annotations = kvMap(form.annotations)
-  const podLabels = { app: name, ...groupLabel, ...kvMap(form.podLabels) }
+  const podLabels = { ...selector, ...groupLabel, ...kvMap(form.podLabels) }
+  if (kind !== 'Deployment') {
+    // 允许不同 kind 同名，但新控制器的默认选择器绝不能相互选中。
+    Object.assign(labels, selector)
+    Object.assign(podLabels, selector)
+  }
   const podAnnotations = kvMap(form.podAnnotations)
   const volumes = new Map<string, Record<string, unknown>>()
+  const claims = new Map<string, Record<string, unknown>>()
   for (const container of form.containers) {
     for (const row of container.volumes) {
-      if (volumes.has(row.name.trim())) continue
-      if (row.type === 'emptyDir') volumes.set(row.name.trim(), { name: row.name.trim(), emptyDir: {} })
-      if (row.type === 'hostPath') volumes.set(row.name.trim(), { name: row.name.trim(), hostPath: { path: row.source.trim() } })
-      if (row.type === 'pvc') volumes.set(row.name.trim(), { name: row.name.trim(), persistentVolumeClaim: { claimName: row.source.trim() } })
+      const name = row.name.trim()
+      if (row.type === 'claimTemplate' && kind === 'StatefulSet' && !claims.has(name)) {
+        claims.set(name, {
+          metadata: { name },
+          spec: {
+            accessModes: ['ReadWriteOnce'],
+            resources: { requests: { storage: `${row.storageGiB?.trim()}Gi` } },
+            ...(row.source.trim() ? { storageClassName: row.source.trim() } : {}),
+          },
+        })
+      }
+      if (volumes.has(name)) continue
+      if (row.type === 'emptyDir') volumes.set(name, { name, emptyDir: {} })
+      if (row.type === 'hostPath') volumes.set(name, { name, hostPath: { path: row.source.trim() } })
+      if (row.type === 'pvc') volumes.set(name, { name, persistentVolumeClaim: { claimName: row.source.trim() } })
     }
   }
   const regular = form.containers.filter((c) => !c.init)
   const init = form.containers.filter((c) => c.init)
   const affinity = buildAffinity(form)
   const spec: Record<string, unknown> = {
-    replicas: Number(form.replicas.trim()),
-    selector: { matchLabels: { app: name } },
+    ...(kind !== 'DaemonSet' ? { replicas: Number(form.replicas.trim()) } : {}),
+    selector: { matchLabels: selector },
     template: {
       metadata: { labels: podLabels, ...(Object.keys(podAnnotations).length ? { annotations: podAnnotations } : {}) },
       spec: {
@@ -485,25 +557,45 @@ function buildDeployment(form: DeploymentForm): Record<string, unknown> {
       },
     },
   }
-  if (form.strategy) {
+  if (kind === 'Deployment' && form.strategy) {
     spec.strategy = form.strategyType === 'Recreate'
       ? { type: 'Recreate' }
       : { type: 'RollingUpdate', rollingUpdate: { maxSurge: form.maxSurge.trim(), maxUnavailable: form.maxUnavailable.trim() } }
   }
-  // spec 级字段，两种策略都生效；留空不写（集群默认 0）。
+  if (kind === 'StatefulSet') {
+    spec.serviceName = governingServiceName(form)
+    if (form.podManagementPolicy === 'Parallel') spec.podManagementPolicy = 'Parallel'
+    if (claims.size) spec.volumeClaimTemplates = [...claims.values()]
+  }
+  if (kind !== 'Deployment' && form.updateStrategy) {
+    let rollingUpdate: Record<string, number | string> | undefined
+    if (form.updateStrategy === 'RollingUpdate') {
+      if (kind === 'DaemonSet') {
+        const max = form.daemonMaxUnavailable.trim()
+        rollingUpdate = { maxUnavailable: max.endsWith('%') ? max : Number(max) }
+      } else if (form.partition.trim()) rollingUpdate = { partition: Number(form.partition.trim()) }
+    }
+    spec.updateStrategy = { type: form.updateStrategy, ...(rollingUpdate ? { rollingUpdate } : {}) }
+  }
   if (form.minReadySeconds.trim()) spec.minReadySeconds = Number(form.minReadySeconds.trim())
   return {
     apiVersion: 'apps/v1',
-    kind: 'Deployment',
+    kind,
     metadata: { name, namespace, labels, ...(Object.keys(annotations).length ? { annotations } : {}) },
     spec,
   }
 }
 
-// HPA 不在表单范围：Radar 原生管理 HorizontalPodAutoscaler（资源列表/详情/
-// 通用 YAML 编辑），创建表单只产出 Deployment 单文档。
-export function buildManifests(form: DeploymentForm): string {
-  return yaml.stringify(buildDeployment(form))
+export function buildManifests(form: DeploymentForm, kind: AppWorkloadKind = 'Deployment'): string {
+  const workload = yaml.stringify(buildWorkload(form, kind))
+  if (kind !== 'StatefulSet' || form.governingServiceMode !== 'create') return workload
+  // 先创建治理 Service。它只提供 Pod 的 DNS 身份，不追加流量端口。
+  const service = {
+    apiVersion: 'v1', kind: 'Service',
+    metadata: { name: governingServiceName(form), namespace: form.namespace.trim() },
+    spec: { clusterIP: 'None', selector: { [appSelectorKey(kind)]: form.name.trim() } },
+  }
+  return `${yaml.stringify(service)}---\n${workload}`
 }
 
 // ── guided editing: live workload → form → merged manifest ─────────────────
@@ -785,7 +877,7 @@ export function formFromDeployment(data: any): DeploymentForm {
   form.strategyType = strategy?.type === 'Recreate' ? 'Recreate' : 'RollingUpdate'
   form.maxSurge = strategy?.rollingUpdate?.maxSurge !== undefined ? String(strategy.rollingUpdate.maxSurge) : '25%'
   form.maxUnavailable = strategy?.rollingUpdate?.maxUnavailable !== undefined ? String(strategy.rollingUpdate.maxUnavailable) : '25%'
-  form.minReadySeconds = data?.kind === 'StatefulSet' || data?.kind === 'Rollout' ? '' : spec.minReadySeconds !== undefined ? String(spec.minReadySeconds) : ''
+  form.minReadySeconds = data?.kind !== 'StatefulSet' && data?.kind !== 'DaemonSet' && data?.kind !== 'Rollout' && spec.minReadySeconds !== undefined ? String(spec.minReadySeconds) : ''
   if (!kept.affinity) {
     const affinity = podSpec.affinity ?? {}
     const rowOf = (exprs: any[], mode: AffinityMode, topologyKey = ''): AffinityRow => ({
@@ -864,9 +956,9 @@ export function formFromDeployment(data: any): DeploymentForm {
 
 /** Validation for the edit flow: full form checks plus edit-only invariants. */
 export function editIssue(data: any, form: DeploymentForm): string | undefined {
-  const issue = formIssue(form)
+  const kind = data?.kind === 'StatefulSet' || data?.kind === 'DaemonSet' || data?.kind === 'Rollout' ? data.kind : 'Deployment'
+  const issue = formIssue(form, kind, false)
   if (issue) return issue
-  const kind = data?.kind === 'StatefulSet' ? 'StatefulSet' : data?.kind === 'Rollout' ? 'Rollout' : 'Deployment'
   if (data?.spec?.selector?.matchExpressions?.length) {
     return `This ${kind} selects Pods with matchExpressions; edit it in the YAML step.`
   }
@@ -998,15 +1090,15 @@ export function mergeDeployment(data: any, form: DeploymentForm, { omitReplicas 
   if (Object.keys(annotations).length) meta.annotations = annotations; else delete meta.annotations
   out.metadata = meta
   const spec = out.spec ?? {}
-  if (omitReplicas) delete spec.replicas
+  if (omitReplicas || data?.kind === 'DaemonSet') delete spec.replicas
   else spec.replicas = num(form.replicas, spec.replicas ?? 1)
-  if (form.strategy) {
+  if ((data?.kind === 'Deployment' || !data?.kind) && form.strategy) {
     spec.strategy = form.strategyType === 'Recreate'
       ? { type: 'Recreate' }
       : { type: 'RollingUpdate', rollingUpdate: { maxSurge: form.maxSurge.trim(), maxUnavailable: form.maxUnavailable.trim() } }
   }
-  // 仅 Deployment 建模此字段；STS/Rollout 不展示策略表单，同名设置原样保留。
-  if (data?.kind !== 'StatefulSet' && data?.kind !== 'Rollout') {
+  // 编辑时仅 Deployment 建模此字段，其他 kind 的存量设置原样保留。
+  if (data?.kind !== 'StatefulSet' && data?.kind !== 'DaemonSet' && data?.kind !== 'Rollout') {
     if (form.minReadySeconds.trim()) spec.minReadySeconds = Number(form.minReadySeconds.trim())
     else delete spec.minReadySeconds
   }

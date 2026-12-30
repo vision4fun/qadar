@@ -57,6 +57,16 @@ export function workloadPodLabels(data: any): Record<string, string> {
   return podTemplate(data)?.metadata?.labels ?? {}
 }
 
+function governingServiceOf(workload: any): string | undefined {
+  return workload?.apiVersion === 'apps/v1' && workload?.kind === 'StatefulSet' ? workload.spec?.serviceName : undefined
+}
+
+/** 只提供 DNS 的治理 Service 没有可供 Ingress/Canary 选择的后端端口。 */
+export function workloadTrafficServices(services: any[], workload: any): any[] {
+  const governing = governingServiceOf(workload)
+  return governing ? services.filter((s) => s.metadata?.name !== governing || s.spec?.ports?.length) : services
+}
+
 /** The Service whose selector is fully satisfied by the workload's Pod labels. */
 export function matchWorkloadService(services: any[], podLabels: Record<string, string>): any {
   return (services ?? []).find((s: any) => selectorMatches(s?.spec?.selector, podLabels))
@@ -137,7 +147,9 @@ export function SetServiceAction({ data, namespace, name, onOpenResource }: {
   const podLabels = workloadPodLabels(target)
   const eligible = Boolean(podTemplate(target)) && !data?.metadata?.deletionTimestamp && !target?.metadata?.deletionTimestamp
   const services = useResources<any>('services', namespace, undefined, { enabled: eligible })
-  const existing = eligible ? matchWorkloadService(services.data ?? [], podLabels) : undefined
+  const governingService = governingServiceOf(target)
+  const candidates = services.data ?? []
+  const existing = eligible ? matchWorkloadService(governingService ? candidates.filter((s) => s.metadata?.name !== governingService) : candidates, podLabels) : undefined
   if (!eligible) return null
   return <>
     <button
@@ -155,6 +167,7 @@ export function SetServiceAction({ data, namespace, name, onOpenResource }: {
         workloadName={target?.metadata?.name ?? name}
         podLabels={podLabels}
         workloadPorts={workloadPortRows(target)}
+        governingService={governingService}
         existing={existing}
         viaRollout={viaRollout}
         onClose={() => setOpen(false)}
@@ -164,11 +177,12 @@ export function SetServiceAction({ data, namespace, name, onOpenResource }: {
   </>
 }
 
-function SetServiceDialog({ namespace, workloadName, podLabels, workloadPorts, existing, viaRollout, onClose, onOpenResource }: {
+function SetServiceDialog({ namespace, workloadName, podLabels, workloadPorts, governingService, existing, viaRollout, onClose, onOpenResource }: {
   namespace: string
   workloadName: string
   podLabels: Record<string, string>
   workloadPorts: ServicePortRow[]
+  governingService?: string
   existing: any
   viaRollout: boolean
   onClose: () => void
@@ -176,8 +190,9 @@ function SetServiceDialog({ namespace, workloadName, podLabels, workloadPorts, e
 }) {
   const { connection } = useConnection()
   const [context] = useState(connection.context)
+  const defaultName = `${workloadName.slice(0, 59).replace(/-+$/, '')}-svc`
   const [form, setForm] = useState<ServiceForm>(() => ({
-    name: existing?.metadata?.name ?? `${workloadName}-svc`,
+    name: existing?.metadata?.name ?? (governingService === defaultName ? `${workloadName.slice(0, 55).replace(/-+$/, '')}-traffic` : defaultName),
     // 存量 NodePort Service 回落到 ClusterIP（NodePort 方案已禁用）。
     type: TYPES.includes(existing?.spec?.type) ? existing.spec.type : 'ClusterIP',
     headless: existing?.spec?.clusterIP === 'None',
@@ -198,7 +213,9 @@ function SetServiceDialog({ namespace, workloadName, podLabels, workloadPorts, e
   const [editing, setEditing] = useState(false)
   const [replace, setReplace] = useState(false)
   const contextChanged = context !== connection.context
-  const issue = formIssue(form)
+  const issue = governingService === form.name.trim()
+    ? 'Choose a different name from the StatefulSet governing Service.'
+    : formIssue(form)
 
   const generate = (from: ServiceForm) => yaml.stringify(buildService(from, namespace))
   const review = () => {
@@ -241,6 +258,7 @@ function SetServiceDialog({ namespace, workloadName, podLabels, workloadPorts, e
     incompleteReason={issue}
     notes={[
       'Ports start from the workload; the selector always follows its Pod labels.',
+      ...(governingService ? ['This action manages a traffic Service, not the StatefulSet governing Service.'] : []),
       existing ? 'The existing Service is updated with server-side apply.' : 'An existing Service will not be created twice.',
       ...(viaRollout ? ['The Rollout references a Deployment (workloadRef) — this action applies to that Deployment.'] : []),
     ]}

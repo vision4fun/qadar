@@ -197,6 +197,30 @@ describe('EditDeploymentAction', () => {
     expect(container.querySelector('[aria-label="Edit StatefulSet"]')).toBeNull()
   })
 
+  it('edits a DaemonSet Pod template without adding replicas or changing its native strategy', async () => {
+    const data = live()
+    data.kind = 'DaemonSet'
+    delete data.spec.replicas
+    delete data.spec.strategy
+    data.spec.updateStrategy = { type: 'OnDelete' }
+    data.spec.minReadySeconds = 10
+    await openWizard(data, 'Edit DaemonSet')
+    expect(document.getElementById('gw-edit-deployment-replicas')).toBeNull()
+    expect(document.body.textContent).toContain('The DaemonSet update strategy stays unchanged.')
+    await setField('Image', 'nginx:1.28')
+    await click('Review manifest')
+    const result = yaml.parse(editor.props.initialYaml)
+    expect(editor.props.initialMode).toBe('apply')
+    expect(editor.props.validatePreview).toBeUndefined()
+    expect(result.kind).toBe('DaemonSet')
+    expect(result.spec).not.toHaveProperty('replicas')
+    expect(result.spec).not.toHaveProperty('strategy')
+    expect(result.spec.updateStrategy).toEqual(data.spec.updateStrategy)
+    expect(result.spec.minReadySeconds).toBe(10)
+    expect(result.spec.selector).toEqual(data.spec.selector)
+    expect(result.spec.template.spec.containers[0].image).toBe('nginx:1.28')
+  })
+
   it('resolves workloadRef Rollouts to the referenced Deployment; inline Rollouts edit themselves', async () => {
     await render(rollout())
     expect(container.querySelector('[aria-label="Edit Deployment"]')).toBeNull()

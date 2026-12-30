@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronLeft, ChevronRight, Loader2, Plus, Trash2 } from 'lucide-react'
 import { clsx } from 'clsx'
@@ -522,7 +522,16 @@ function UsersSection({ active, cluster, projects }: { active: boolean; cluster:
   const [adminBusy, setAdminBusy] = useState(false)
   const [adminError, setAdminError] = useState('')
   const [confirmingAdmin, setConfirmingAdmin] = useState<string | null>(null)
+  const [deletingUser, setDeletingUser] = useState<string | null>(null)
+  const [deleteBusy, setDeleteBusy] = useState(false)
+  const [deleteError, setDeleteError] = useState('')
   const adminCount = (users ?? []).filter(u => u.admin).length
+
+  useEffect(() => {
+    if (!deleteBusy && deletingUser && users && !users.some(user => user.username === deletingUser)) {
+      setDeletingUser(null)
+    }
+  }, [deleteBusy, deletingUser, users])
 
   const runAdmin = async (fn: () => Promise<void>, self = false) => {
     setAdminError('')
@@ -537,6 +546,28 @@ function UsersSection({ active, cluster, projects }: { active: boolean; cluster:
       setAdminError(e instanceof Error ? e.message : String(e))
     } finally {
       setAdminBusy(false)
+    }
+  }
+
+  const handleDeleteUser = async (username: string) => {
+    setDeleteError('')
+    setDeleteBusy(true)
+    try {
+      await apiJSON(`/api/users/${encodeURIComponent(username)}`, { method: 'DELETE' })
+      await queryClient.cancelQueries({ queryKey: ['gateway-users'] })
+      queryClient.setQueryData<GatewayUser[]>(['gateway-users'], previous => previous?.filter(user => user.username !== username))
+      setChecked(previous => previous.filter(user => user !== username))
+      setDeletingUser(null)
+      for (const queryKey of [
+        ['gateway-users'], ['gateway-project-members'], ['gateway-user-namespaces', username],
+        ['gateway-mcp-all-tokens'], ['gateway-apply-requests'], ['gateway-quota-requests'],
+      ]) {
+        void queryClient.invalidateQueries({ queryKey })
+      }
+    } catch (e) {
+      setDeleteError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setDeleteBusy(false)
     }
   }
 
@@ -667,7 +698,7 @@ function UsersSection({ active, cluster, projects }: { active: boolean; cluster:
               ) : u.admin ? (
                 <button
                   type="button"
-                  disabled={adminBusy || adminCount <= 1}
+                  disabled={adminBusy || deletingUser !== null || adminCount <= 1}
                   onClick={() => { setConfirmingAdmin(u.username); setAdminError('') }}
                   aria-label={`Remove admin ${u.username}`}
                   title={adminCount <= 1 ? 'The last super admin cannot be removed' : undefined}
@@ -676,13 +707,33 @@ function UsersSection({ active, cluster, projects }: { active: boolean; cluster:
               ) : (
                 <button
                   type="button"
-                  disabled={adminBusy}
+                  disabled={adminBusy || deletingUser !== null}
                   onClick={() => void runAdmin(() => addAdmin(u.username))}
                   aria-label={`Make admin ${u.username}`}
                   className="shrink-0 rounded border border-theme-border px-2 py-1 text-xs text-theme-text-secondary hover:text-theme-text-primary disabled:opacity-50"
                 >Make admin</button>
               )}
+              {me?.username && u.username !== me.username && (!u.admin || adminCount > 1) && (
+                <button
+                  type="button"
+                  disabled={deleteBusy || deletingUser !== null || confirmingAdmin !== null || adminBusy || busy}
+                  onClick={() => { setDeletingUser(u.username); setDeleteError('') }}
+                  aria-label={`Delete user ${u.username}`}
+                  title="Delete user"
+                  className={iconButtonClass}
+                ><Trash2 className="h-4 w-4" /></button>
+              )}
             </div>
+            {deletingUser === u.username && (
+              <div className="mt-2 space-y-2 border-t border-theme-border-subtle pt-2">
+                <p className="text-xs text-theme-text-secondary">Delete this user from Radar? Their grants and API tokens will be removed. If they can still sign in through SSO, Radar will register them again.</p>
+                {deleteError && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{deleteError}</p>}
+                <div className="flex gap-2 text-xs">
+                  <button type="button" disabled={deleteBusy} onClick={() => void handleDeleteUser(u.username)} className="rounded bg-red-600 px-2 py-1 font-medium text-white hover:bg-red-500 disabled:opacity-50">Delete user</button>
+                  <button type="button" disabled={deleteBusy} onClick={() => setDeletingUser(null)} className="rounded border border-theme-border px-2 py-1 text-theme-text-secondary hover:text-theme-text-primary disabled:opacity-50">Cancel</button>
+                </div>
+              </div>
+            )}
           </li>
         ))}
       </ul>
@@ -697,7 +748,7 @@ function UsersSection({ active, cluster, projects }: { active: boolean; cluster:
           spellCheck={false}
           aria-label="New super admin username"
         />
-        <button type="button" disabled={adminBusy} onClick={handleAddAdmin} className={primaryButtonClass}>
+        <button type="button" disabled={adminBusy || deletingUser !== null} onClick={handleAddAdmin} className={primaryButtonClass}>
           {adminBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
           Add admin
         </button>
@@ -720,7 +771,7 @@ function UsersSection({ active, cluster, projects }: { active: boolean; cluster:
               {projects.map(p => <option key={p.name} value={p.name}>{p.name}</option>)}
             </select>
             <RoleSelect value={role} onChange={setRole} ariaLabel="Bulk member role" />
-            <button type="button" disabled={busy} onClick={handleAdd} className={primaryButtonClass}>
+            <button type="button" disabled={busy || deletingUser !== null} onClick={handleAdd} className={primaryButtonClass}>
               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
               Add to project
             </button>
