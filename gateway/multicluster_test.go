@@ -233,6 +233,7 @@ type memRepo struct {
 	// radar_mc_state 'acr_config' blob; the zero value means unset.
 	acrCfg      acrConfig
 	ackAgentCfg map[string]ackAgentConfig
+	ackIndexes  []ackInvestigationIndex
 	// Per-cluster child launch parameter overrides (store_childparams.go),
 	// mirroring radar_mc_cluster_params; only non-empty overrides stored.
 	childParams map[string]map[string]string
@@ -1149,6 +1150,12 @@ func TestGatewayClusterManagementPage(t *testing.T) {
 	page := doJSON(gw, sessionRequest(http.MethodGet, "/clusters"))
 	if page.Code != http.StatusOK || page.Header().Get("Location") != "" || !strings.Contains(page.Body.String(), `id="managed-list"`) {
 		t.Fatalf("management page must be served directly by the gateway: %d %s", page.Code, page.Body)
+	}
+	// First-launch empty state carries the one-click ROS entry for the RAM
+	// user behind the global Aliyun AccessKey (hidden until the list loads empty).
+	if body := page.Body.String(); !strings.Contains(body, `id="managed-onboarding"`) ||
+		!strings.Contains(body, "templateUrl=https%3A%2F%2Fraw.githubusercontent.com%2Fvision4fun%2Fqadar%2Frefs%2Fheads%2Fmain%2Fdocs%2Fradar-ram-v2.ros.json") {
+		t.Fatalf("management page lost the ROS one-click onboarding link: %s", body)
 	}
 	const path = "/api/clusters?managed=1"
 	for _, tc := range []struct {

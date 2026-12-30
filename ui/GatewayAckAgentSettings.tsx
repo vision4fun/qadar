@@ -2,16 +2,15 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Bot, Loader2, Radio } from 'lucide-react'
 import { getBasename } from '@radar-web/api/config'
-import { ACK_AGENT_SETTINGS_CHANGED } from './AckInvestigationDisclosure'
+import { ACK_AGENT_SETTINGS_CHANGED, ackPageLanguage } from './AckInvestigationDisclosure'
 
-interface ManagedCluster { name: string; removing?: boolean }
+interface ManagedCluster { name: string; context?: string; removing?: boolean }
 interface ConfigView {
   configured: boolean
   globalAvailable?: boolean
-  region: string
   clusterId: string
   accessKeyId: string
-  language: 'zh' | 'en'
+  mode?: 'chat' | 'agent'
   timeoutSeconds: number
 }
 
@@ -20,6 +19,7 @@ const endpoint = (path: 'config' | 'test', cluster: string) => `/api/ack-agent/$
 const inputClass = 'w-full rounded-md border border-theme-border bg-theme-surface px-2.5 py-1.5 text-sm text-theme-text-primary placeholder:text-theme-text-disabled focus:border-skyhook-500 focus:outline-none'
 const buttonClass = 'inline-flex items-center gap-1.5 rounded-md border border-theme-border px-3 py-1.5 text-sm text-theme-text-secondary hover:text-theme-text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50'
 const labelClass = 'mb-1 block text-xs font-medium text-theme-text-secondary'
+const maxTimeoutSeconds = 300
 
 async function fetchManagedClusters(signal: AbortSignal): Promise<ManagedCluster[]> {
   const res = await fetch('/api/clusters?managed=1', { credentials: 'same-origin', signal })
@@ -52,14 +52,14 @@ export function GatewayAckAgentSettings() {
   const [busy, setBusy] = useState(false)
   const base = getBasename().replace(/^\/c\//, '')
   const options = clusters.data ?? []
-  const cluster = [selected, base].find(name => options.some(row => row.name === name)) ?? options[0]?.name ?? ''
+  const cluster = options.find(row => row.name === selected) ?? options.find(row => row.name === base) ?? options[0]
 
   return <div className="space-y-4">
     <div className="flex gap-3 rounded-md border border-theme-border bg-theme-elevated p-3">
       <div className="grid h-9 w-9 shrink-0 place-items-center rounded-md bg-skyhook-500/10 text-accent-text"><Bot className="h-5 w-5" aria-hidden /></div>
       <div>
         <h3 className="text-base font-semibold text-theme-text-primary">ACK Agent</h3>
-        <p className="text-xs text-theme-text-secondary">Choose a credential source for each managed cluster.</p>
+        <p className="text-xs text-theme-text-secondary">Choose a conversation mode and credential source for each managed cluster.</p>
         <p className="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs">
           <span className="font-medium text-amber-700 dark:text-amber-300">ACK Agent is a paid feature.</span>
           <a className="text-accent-text underline underline-offset-2" href="https://ecs.console.aliyun.com/ecagent/usage" target="_blank" rel="noopener noreferrer">
@@ -73,16 +73,16 @@ export function GatewayAckAgentSettings() {
       : cluster ? <>
         <label className="block sm:max-w-xs">
           <span className={labelClass}>Managed cluster</span>
-          <select className={inputClass} value={cluster} disabled={busy} onChange={e => setSelected(e.target.value)}>
+          <select className={inputClass} value={cluster.name} disabled={busy} onChange={e => setSelected(e.target.value)}>
             {options.map(row => <option key={row.name} value={row.name} data-no-translate>{row.name}</option>)}
           </select>
         </label>
-        <ClusterSettings key={cluster} cluster={cluster} setBusy={setBusy} />
+        <ClusterSettings key={cluster.name} cluster={cluster} setBusy={setBusy} />
       </> : <p className="text-xs text-theme-text-secondary">No managed clusters are available.</p>}
   </div>
 }
 
-function ClusterSettings({ cluster, setBusy }: { cluster: string; setBusy: (busy: boolean) => void }) {
+function ClusterSettings({ cluster: { name: cluster, context }, setBusy }: { cluster: ManagedCluster; setBusy: (busy: boolean) => void }) {
   const config = useQuery({
     queryKey: configKey(cluster),
     queryFn: async ({ signal }) => {
@@ -94,19 +94,20 @@ function ClusterSettings({ cluster, setBusy }: { cluster: string; setBusy: (busy
   })
   if (config.isPending) return <p role="status" className="text-xs text-theme-text-secondary">Loading ACK Agent settings…</p>
   if (config.isError) return <LoadError message={config.error.message} retry={() => void config.refetch()} />
-  return <SettingsForm cluster={cluster} saved={config.data} setBusy={setBusy} />
+  const suggestedClusterId = /^kubernetes-admin-(c[0-9a-f]{32})$/.exec(context ?? '')?.[1] ?? ''
+  return <SettingsForm cluster={cluster} saved={config.data} suggestedClusterId={suggestedClusterId} setBusy={setBusy} />
 }
 
 type Action = 'save' | 'test' | 'remove'
-type Draft = Omit<ConfigView, 'configured' | 'globalAvailable' | 'timeoutSeconds'> & {
-  authMode: 'local' | 'global'; timeoutSeconds: string; accessKeySecret: string
+type Draft = Omit<ConfigView, 'configured' | 'globalAvailable' | 'clusterId' | 'timeoutSeconds' | 'mode'> & {
+  mode: NonNullable<ConfigView['mode']>; authMode: 'local' | 'global'; clusterId: string | null; timeoutSeconds: string; accessKeySecret: string
 }
-const toDraft = ({ region, clusterId, accessKeyId, language, timeoutSeconds, globalAvailable }: ConfigView): Draft => ({
-  region, clusterId, accessKeyId, language, timeoutSeconds: String(timeoutSeconds), accessKeySecret: '',
+const toDraft = ({ clusterId, accessKeyId, mode, timeoutSeconds, globalAvailable }: ConfigView): Draft => ({
+  clusterId: clusterId || null, accessKeyId, mode: mode === 'agent' ? 'agent' : 'chat', timeoutSeconds: String(timeoutSeconds), accessKeySecret: '',
   authMode: !accessKeyId && (globalAvailable || clusterId) ? 'global' : 'local',
 })
 
-function SettingsForm({ cluster, saved, setBusy }: { cluster: string; saved: ConfigView; setBusy: (busy: boolean) => void }) {
+function SettingsForm({ cluster, saved, suggestedClusterId, setBusy }: { cluster: string; saved: ConfigView; suggestedClusterId: string; setBusy: (busy: boolean) => void }) {
   const queryClient = useQueryClient()
   const [draft, setDraft] = useState(() => toDraft(saved))
   const [action, setAction] = useState<Action | null>(null)
@@ -115,6 +116,8 @@ function SettingsForm({ cluster, saved, setBusy }: { cluster: string; saved: Con
   const [error, setError] = useState('')
   const inFlight = useRef<AbortController | null>(null)
   const secretHintId = useId()
+  const clusterIdHint = useId()
+  const modeHint = useId()
   useEffect(() => () => {
     if (inFlight.current) {
       inFlight.current.abort()
@@ -126,8 +129,10 @@ function SettingsForm({ cluster, saved, setBusy }: { cluster: string; saved: Con
   const canKeepSecret = Boolean(keyID && saved.configured && keyID === saved.accessKeyId)
   const usingGlobal = draft.authMode === 'global'
   const timeout = Number(draft.timeoutSeconds)
-  const canSubmit = Boolean(draft.region.trim() && draft.clusterId.trim() &&
-    (usingGlobal ? saved.globalAvailable : keyID && (canKeepSecret || draft.accessKeySecret.trim())) && Number.isInteger(timeout) && timeout >= 10 && timeout <= 120)
+  const clusterId = draft.clusterId ?? suggestedClusterId
+  const clusterIdIsSuggested = draft.clusterId === null && suggestedClusterId !== ''
+  const canSubmit = Boolean(clusterId.trim() &&
+    (usingGlobal ? saved.globalAvailable : keyID && (canKeepSecret || draft.accessKeySecret.trim())) && Number.isInteger(timeout) && timeout >= 10 && timeout <= maxTimeoutSeconds)
   const edit = <K extends keyof Draft>(key: K, value: Draft[K]) => {
     setDraft(prev => ({ ...prev, [key]: value }))
     setNotice('')
@@ -148,7 +153,8 @@ function SettingsForm({ cluster, saved, setBusy }: { cluster: string; saved: Con
         ...(next !== 'remove' && {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            region: draft.region, clusterId: draft.clusterId, language: draft.language, timeoutSeconds: timeout,
+            clusterId, mode: draft.mode, timeoutSeconds: timeout,
+            ...(next === 'test' && { language: ackPageLanguage() }),
             accessKeyId: usingGlobal ? '' : draft.accessKeyId,
             accessKeySecret: usingGlobal ? '' : draft.accessKeySecret,
           }),
@@ -191,14 +197,13 @@ function SettingsForm({ cluster, saved, setBusy }: { cluster: string; saved: Con
     </div>
     <fieldset disabled={action !== null || confirming} className="min-w-0 space-y-3 p-3 disabled:opacity-70">
       <div className="grid gap-3 sm:grid-cols-2">
-        <label>
-          <span className={labelClass}>ACK region</span>
-          <input className={inputClass} value={draft.region} placeholder="cn-hangzhou" maxLength={64} onChange={e => edit('region', e.target.value)} spellCheck={false} />
-        </label>
-        <label>
-          <span className={labelClass}>ACK cluster ID</span>
-          <input className={`${inputClass} font-mono`} value={draft.clusterId} placeholder="c…" maxLength={128} onChange={e => edit('clusterId', e.target.value)} spellCheck={false} />
-        </label>
+        <div>
+          <label className="block">
+            <span className={labelClass}>ACK/ACS cluster ID</span>
+            <input className={`${inputClass} font-mono`} value={clusterId} placeholder="c…" maxLength={128} onChange={e => edit('clusterId', e.target.value)} spellCheck={false} aria-describedby={clusterIdIsSuggested ? clusterIdHint : undefined} />
+          </label>
+          {clusterIdIsSuggested && <p id={clusterIdHint} className="mt-1 text-xs text-theme-text-secondary">Inferred from the kubeconfig context. Verify before saving.</p>}
+        </div>
         <label>
           <span className={labelClass}>Authentication mode</span>
           <select className={inputClass} value={draft.authMode} onChange={e => edit('authMode', e.target.value === 'global' ? 'global' : 'local')}>
@@ -228,21 +233,36 @@ function SettingsForm({ cluster, saved, setBusy }: { cluster: string; saved: Con
       {!usingGlobal && <p id={secretHintId} className="text-xs text-theme-text-tertiary">
         {canKeepSecret ? 'Leave empty to keep the stored secret' : 'Enter the secret for this AccessKey ID.'}
       </p>}
-      <div className="grid gap-3 border-t border-theme-border pt-3 sm:grid-cols-2">
-        <label>
-          <span className={labelClass}>Agent language</span>
-          <select className={inputClass} value={draft.language} onChange={e => edit('language', e.target.value as Draft['language'])}>
-            <option value="zh">中文</option><option value="en">English</option>
-          </select>
-        </label>
-        <label>
+      <div className="grid grid-cols-2 items-start gap-x-3 gap-y-2 border-t border-theme-border pt-3">
+        <fieldset className="min-w-0" aria-describedby={modeHint}>
+          <legend className={labelClass}>Conversation mode</legend>
+          <div className="grid grid-cols-2 gap-0.5 rounded-md border border-theme-border bg-theme-elevated p-0.5">
+            {(['chat', 'agent'] as const).map(mode => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={draft.mode === mode}
+                data-no-translate
+                className={`min-w-0 rounded px-1 py-1 text-center text-sm font-medium focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-skyhook-500 ${draft.mode === mode ? 'btn-brand' : 'text-theme-text-secondary hover:text-theme-text-primary'}`}
+                onClick={() => edit('mode', mode)}
+              >
+                {mode === 'chat' ? 'Chat' : 'Agent'}
+              </button>
+            ))}
+          </div>
+        </fieldset>
+        <label className="min-w-0">
           <span className={labelClass}>Timeout (seconds)</span>
-          <input className={inputClass} type="number" min={10} max={120} step={1} value={draft.timeoutSeconds} onChange={e => edit('timeoutSeconds', e.target.value)} />
+          <input className={inputClass} type="number" min={10} max={maxTimeoutSeconds} step={1} value={draft.timeoutSeconds} onChange={e => edit('timeoutSeconds', e.target.value)} />
         </label>
+        <div id={modeHint} className="col-span-2 space-y-1 text-xs">
+          <p className="text-theme-text-secondary">Chat mode analyzes only the conversation content.</p>
+          <p className="text-amber-700 dark:text-amber-300">Agent mode needs to read or write cluster state. This carries risk and requires high-privilege credentials.</p>
+        </div>
       </div>
     </fieldset>
     <div className="space-y-2 border-t border-theme-border bg-theme-elevated px-3 py-3">
-      <p className="text-xs text-theme-text-secondary">Connection testing uses this form without saving. It does not check cluster access or run a diagnosis.</p>
+      <p className="text-xs text-theme-text-secondary">Connection testing uses the current form without saving. It runs in Chat mode and does not verify Agent access to the cluster.</p>
       {error && <p role="alert" className="text-xs text-red-600 dark:text-red-400">{error}</p>}
       {(notice || action === 'test') && <p role="status" className="text-xs text-theme-text-secondary">{action === 'test' ? 'Testing ACK Agent connection…' : notice}</p>}
       <div className="flex flex-wrap items-center gap-2">

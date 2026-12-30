@@ -35,6 +35,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  document.documentElement.removeAttribute('lang')
 })
 
 describe('l10n language toggle', () => {
@@ -44,6 +45,7 @@ describe('l10n language toggle', () => {
     const btn = document.getElementById('radar-lang-toggle') as HTMLButtonElement
     expect(btn).not.toBeNull()
     expect(btn.textContent).toBe('EN')
+    expect(document.documentElement.lang).toBe('zh-CN')
     expect(btn.parentElement?.id).toBe('right-controls')
     expect(document.getElementById('probe')?.textContent).toBe('已纳管集群')
   })
@@ -63,6 +65,7 @@ describe('l10n language toggle', () => {
     bootRuntime()
     const btn = document.getElementById('radar-lang-toggle') as HTMLButtonElement
     expect(btn.textContent).toBe('中文')
+    expect(document.documentElement.lang).toBe('en')
     expect(document.getElementById('probe')?.textContent).toBe('Managed clusters')
     // 动态新增的英文文本同样不被翻译。
     const span = document.createElement('span')
@@ -173,6 +176,21 @@ describe('l10n language toggle', () => {
     expect(document.getElementById('age')?.textContent).toBe('5 分钟前')
     expect(document.getElementById('window')?.textContent).toBe('最近 5 分钟')
     expect(document.getElementById('compound-age')?.textContent).toBe('3 小时 20 分钟前')
+  })
+
+  it('翻译节点限额、Sveltos 状态和更新操作，保留命令原文', () => {
+    const dictSrc = fs.readFileSync(path.resolve(here, '../l10n/zh-cn.dict.js'), 'utf8')
+    ;(window as unknown as { eval: (s: string) => void }).eval(dictSrc)
+    document.body.innerHTML = '<main><div id="limits" aria-label="Memory limits: none visible.">Limits</div>' +
+      '<p id="unlimited">At least 3 Pods have no limit</p><p id="sveltos">No matching clusters</p>' +
+      '<button aria-label="Copy update command">Copy</button><code>brew upgrade radar</code></main>'
+    bootRuntime()
+    expect(document.getElementById('limits')?.textContent).toBe('限额')
+    expect(document.getElementById('limits')?.getAttribute('aria-label')).toBe('内存 限额：未看到任何限额')
+    expect(document.getElementById('unlimited')?.textContent).toBe('至少 3 个 Pod 未设置限额')
+    expect(document.getElementById('sveltos')?.textContent).toBe('没有匹配的集群')
+    expect(document.querySelector('main button')?.getAttribute('aria-label')).toBe('复制更新命令')
+    expect(document.querySelector('main code')?.textContent).toBe('brew upgrade radar')
   })
 
   it('translates the assigned-node summary and its scope with the real dictionary', () => {

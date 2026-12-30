@@ -688,6 +688,7 @@ const setupHTML = `<!DOCTYPE html>
     <ul id="managed-list"></ul>
     <p class="warning" id="managed-warning" role="status"></p>
     <p class="err" id="managed-error" role="alert"></p>
+    <p class="hint" id="managed-onboarding" hidden>首次使用建议先创建全局阿里云凭据：<a href="https://ros.console.aliyun.com/cn-hangzhou/stacks/create?templateType=url&amp;templateUrl=https%3A%2F%2Fraw.githubusercontent.com%2Fvision4fun%2Fqadar%2Frefs%2Fheads%2Fmain%2Fdocs%2Fradar-ram-v2.ros.json&amp;step=1&amp;stackNamePrefix=radar-ram&amp;disableRollback=false" target="_blank" rel="noreferrer">通过 ROS 一键创建 Radar RAM 用户并授权</a>，再在 RAM 控制台为该用户生成 AK/SK，配置到网关环境变量后纳管集群。</p>
   </section>
   <form id="adopt">
     <div class="row">
@@ -732,12 +733,14 @@ async function loadManagedClusters() {
   const status = $('managed-status');
   try {
     const res = await fetch('/api/clusters?managed=1');
-    if (res.status === 401) { status.textContent = '请先登录网关。'; return; }
-    if (res.status === 403) { status.textContent = '仅网关管理员可以管理集群。'; return; }
+    if (res.status === 401) { status.textContent = '请先登录网关。'; $('managed-onboarding').hidden = true; return; }
+    if (res.status === 403) { status.textContent = '仅网关管理员可以管理集群。'; $('managed-onboarding').hidden = true; return; }
     if (!res.ok) throw new Error('读取集群列表失败');
     const rows = await res.json();
     $('managed-list').replaceChildren();
     status.textContent = rows.length ? '' : '还没有纳管任何集群。';
+    // 首启空态才建议一键创建全局 AK/SK 的 RAM 用户；有集群后收起。
+    $('managed-onboarding').hidden = rows.length !== 0;
     for (const row of rows) {
       const item = document.createElement('li');
       const info = document.createElement('span');
@@ -784,6 +787,7 @@ async function loadManagedClusters() {
     }
   } catch (e) {
     status.textContent = '无法加载集群列表，请刷新重试。';
+    $('managed-onboarding').hidden = true;
   }
 }
 loadManagedClusters();

@@ -22,6 +22,119 @@ export const gatewayPatches: SourcePatch[] = [
   // ── ACK Agent：保留原调查入口和视图，每轮发送前确认 ──
   {
     file: 'web/src/api/diagnose.ts',
+    find: `export interface AgentInfo {`,
+    replace: `import type { AckInputBatch, AckInputAnswers } from '@gw/AckInvestigationDisclosure';
+
+export interface AgentInfo {`,
+  },
+  {
+    file: 'web/src/api/diagnose.ts',
+    find: `export interface Diagnosis {
+  healthy?: boolean;`,
+    replace: `export interface Diagnosis {
+  ackGuidance?: boolean;
+  healthy?: boolean;`,
+  },
+  {
+    file: 'web/src/components/diagnose/AssessmentCard.tsx',
+    find: `              tone === "healthy"
+                ? HEALTHY_DEFINITION[diagnosis.certainty]
+                : CERTAINTY_DEFINITION[diagnosis.certainty]`,
+    replace: `              diagnosis.ackGuidance
+                ? "ACK Agent guidance"
+                : tone === "healthy"
+                  ? HEALTHY_DEFINITION[diagnosis.certainty]
+                  : CERTAINTY_DEFINITION[diagnosis.certainty]`,
+  },
+  {
+    file: 'web/src/api/diagnose.ts',
+    find: `    | "replay_complete";
+  phase?: string;`,
+    replace: `    | "replay_complete"
+    | "ack_input";
+  ackInput?: AckInputBatch | null;
+  phase?: string;`,
+  },
+  {
+    file: 'web/src/api/diagnose.ts',
+    find: `  status: "running" | "stopping" | "done" | "error" | "stopped" | "stale";`,
+    replace: `  status: "running" | "stopping" | "done" | "error" | "stopped" | "stale" | "awaiting_input";`,
+  },
+  {
+    file: 'web/src/components/diagnose/Home.tsx',
+    find: `const historyStatuses = {`,
+    replace: `const historyStatuses = {
+  awaiting_input: {
+    label: "Waiting for a response",
+    short: "Waiting for a response",
+    Icon: CircleAlert,
+    className: "text-warning-text",
+  },`,
+  },
+  {
+    file: 'web/src/components/diagnose/Home.tsx',
+    find: `  switch (status) {
+    case "running":`,
+    replace: `  switch (status) {
+    case "awaiting_input":
+      return { text: "Waiting for a response", cls: "text-warning-text" };
+    case "running":`,
+  },
+  {
+    file: 'web/src/api/diagnose.ts',
+    find: `// stopRun cancels a run's in-flight agent.`,
+    replace: `export async function resumeACKRun(id: string, body: { batchId: string; answers: AckInputAnswers; ackLanguage: 'zh' | 'en' }): Promise<void> {
+  const res = await fetch(\`\${RUNS()}/\${encodeURIComponent(id)}/resume\`, {
+    method: "POST",
+    credentials: getCredentialsMode(),
+    headers: { "Content-Type": "application/json", ...getAuthHeaders(), ...connectionHeaders(connectionHeaderValue()) },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await diagnoseError(res);
+}
+
+// stopRun cancels a run's in-flight agent.`,
+  },
+  {
+    file: 'web/src/api/diagnose.ts',
+    find: `    "replay_complete",
+  ] as const)`,
+    replace: `    "replay_complete",
+    "ack_input",
+  ] as const)`,
+  },
+  {
+    file: 'web/src/api/diagnose.ts',
+    find: `  onReplayStart?: () => void;`,
+    replace: `  onReplayStart?: () => void;
+  onAckArchiveReset?: (canContinue: boolean) => void;`,
+  },
+  {
+    file: 'web/src/api/diagnose.ts',
+    find: `  es.onopen = () => handlers.onReplayStart?.();`,
+    replace: `  es.onopen = () => handlers.onReplayStart?.();
+  es.addEventListener("ack_archive_reset", (event: MessageEvent) => {
+    if (closed) return;
+    let canContinue = false;
+    try { canContinue = JSON.parse(event.data)?.canContinue === true; } catch { /* 默认禁用追问 */ }
+    handlers.onAckArchiveReset?.(canContinue);
+  });
+  es.addEventListener("ack_archive_complete", close);`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `      onReplayStart: () => {`,
+    replace: `      onAckArchiveReset: (canContinue) => {
+        if (!ackInvestigation) return;
+        setACKArchiveCanContinue(canContinue);
+        discardACKHistory();
+        lastProgressAt.current = undefined;
+        setHistoryUnavailable(null);
+      },
+      onReplayStart: () => {`,
+  },
+  {
+    file: 'web/src/api/diagnose.ts',
     find: `  hosted?: boolean;`,
     replace: `  hosted?: boolean;
   ackClusterInstance?: string;`,
@@ -30,6 +143,7 @@ export const gatewayPatches: SourcePatch[] = [
     file: 'web/src/api/diagnose.ts',
     find: `    // The backend validates this issue against the investigated resource.`,
     replace: `    ackConfirmed?: boolean;
+    ackLanguage?: 'zh' | 'en';
     ackIssueReason?: string;
     ackClusterInstance?: string;
     // The backend validates this issue against the investigated resource.`,
@@ -40,7 +154,7 @@ export const gatewayPatches: SourcePatch[] = [
   },
 ): Promise<void> {`,
     replace: `    explainAssessment?: number;
-    ackConfirmed?: boolean;
+    ackLanguage?: 'zh' | 'en';
   },
 ): Promise<void> {`,
   },
@@ -48,7 +162,7 @@ export const gatewayPatches: SourcePatch[] = [
     file: 'web/src/components/diagnose/DiagnoseContext.tsx',
     find: `export interface Target {
   kind: string;`,
-    replace: `import { ACK_INVESTIGATION_AGENT, ACK_AGENT_SETTINGS_CHANGED } from '@gw/AckInvestigationDisclosure';
+    replace: `import { ACK_INVESTIGATION_AGENT, ACK_AGENT_SETTINGS_CHANGED, ackPageLanguage } from '@gw/AckInvestigationDisclosure';
 
 export interface Target {
   ackIssueReason?: string;
@@ -92,8 +206,17 @@ export interface Target {
     find: `        kind: knownKindForPluralWithGroup(t.kind, t.group) ?? t.kind,
         group: t.group,`,
     replace: `        kind: ackInvestigation ? t.kind : (knownKindForPluralWithGroup(t.kind, t.group) ?? t.kind),
-        ...(ackInvestigation && { ackConfirmed, ackIssueReason: t.ackIssueReason, ackClusterInstance: t.ackClusterInstance }),
+        ...(ackInvestigation && { ackConfirmed, ackLanguage: ackPageLanguage(), ackIssueReason: t.ackIssueReason, ackClusterInstance: t.ackClusterInstance }),
         group: t.group,`,
+  },
+  {
+    file: 'web/src/components/diagnose/DiagnoseContext.tsx',
+    find: `        lookBack: t.lookBack,
+        askedAt: t.askedAt,
+      },`,
+    replace: `        lookBack: ackInvestigation ? undefined : t.lookBack,
+        askedAt: ackInvestigation ? undefined : t.askedAt,
+      },`,
   },
   {
     file: 'web/src/components/diagnose/DiagnoseContext.tsx',
@@ -140,14 +263,14 @@ export interface Target {
     file: 'web/src/components/diagnose/DiagnoseSurface.tsx',
     find: `import type { ConsentSubject } from "./AgentControls";`,
     replace: `import type { ConsentSubject } from "./AgentControls";
-import { ACK_INVESTIGATION_AGENT, ackInvestigationConsent } from '@gw/AckInvestigationDisclosure';`,
+import { ACK_INVESTIGATION_AGENT, ackInvestigationConsent, ackQuestionConsent } from '@gw/AckInvestigationDisclosure';`,
   },
   {
     file: 'web/src/components/diagnose/DiagnoseSurface.tsx',
     find: `  const exampleOpen = isExampleInvestigation(d.activeRunId);`,
     replace: `  const ackInvestigation = d.selectedAgent === ACK_INVESTIGATION_AGENT;
   const pending = d.pendingTarget;
-  const pendingSubject = ackInvestigation && pending ? {
+  const pendingSubject = ackInvestigation && pending && !pending.question ? {
     title: [pending.kind, pending.namespace ? pending.namespace + '/' + pending.name : pending.name,
       pending.group ? '(' + pending.group + ')' : '(core API)'].join(' '),
     detail: pending.ackIssueReason,
@@ -164,7 +287,7 @@ import { ACK_INVESTIGATION_AGENT, ackInvestigationConsent } from '@gw/AckInvesti
     find: `          copy={consentCopy}
           subject={consentSubject(d.pendingTarget)}
           onOpenSettings={openSettings ?? undefined}`,
-    replace: `          copy={ackInvestigation ? ackInvestigationConsent : consentCopy}
+    replace: `          copy={ackInvestigation ? (pending?.question ? ackQuestionConsent : ackInvestigationConsent) : consentCopy}
           subject={pendingSubject}
           onOpenSettings={openSettings ?? undefined}`,
   },
@@ -173,9 +296,222 @@ import { ACK_INVESTIGATION_AGENT, ackInvestigationConsent } from '@gw/AckInvesti
     find: `        copy={consentCopy}
         subject={consentSubject(d.pendingTarget)}
         onOpenSettings={openSettings ?? undefined}`,
-    replace: `        copy={ackInvestigation ? ackInvestigationConsent : consentCopy}
+    replace: `        copy={ackInvestigation ? (pending?.question ? ackQuestionConsent : ackInvestigationConsent) : consentCopy}
         subject={pendingSubject}
         onOpenSettings={openSettings ?? undefined}`,
+  },
+  {
+    file: 'web/src/components/diagnose/QuestionComposer.tsx',
+    find: `import { useDiagnose } from "./DiagnoseContext";`,
+    replace: `import { useDiagnose } from "./DiagnoseContext";
+import { ACK_INVESTIGATION_AGENT } from '@gw/AckInvestigationDisclosure';`,
+  },
+  {
+    file: 'web/src/components/diagnose/QuestionComposer.tsx',
+    find: `  const { openInvestigation, agentLabel, questionDraft, saveQuestionDraft } =
+    useDiagnose();`,
+    replace: `  const { openInvestigation, agentLabel, selectedAgent, questionDraft, saveQuestionDraft } =
+    useDiagnose();
+  const ackQuestion = selectedAgent === ACK_INVESTIGATION_AGENT;
+  const maxNamespaces = ackQuestion ? 1 : MAX_START_NAMESPACES;
+  const maxLength = ackQuestion ? 4000 : MAX_QUESTION_LENGTH;`,
+  },
+  {
+    file: 'web/src/components/diagnose/QuestionComposer.tsx',
+    find: `  const tooMany = picked.length > MAX_START_NAMESPACES;`,
+    replace: `  const tooMany = picked.length > maxNamespaces;`,
+  },
+  {
+    file: 'web/src/components/diagnose/QuestionComposer.tsx',
+    find: `  const tooLong = [...question].length > MAX_QUESTION_LENGTH;`,
+    replace: `  const questionLength = ackQuestion ? new TextEncoder().encode(question).length : [...question].length;
+  const tooLong = questionLength > maxLength;`,
+  },
+  {
+    file: 'web/src/components/diagnose/QuestionComposer.tsx',
+    find: `    startIn.length >= MAX_START_NAMESPACES`,
+    replace: `    startIn.length >= maxNamespaces`,
+  },
+  {
+    file: 'web/src/components/diagnose/QuestionComposer.tsx',
+    find: `        {requireResource ? "Choose a resource and describe what you want to investigate or change." : "Describe a problem, or ask whether something looks right."} {agentLabel}{" "}
+        investigates it with Radar’s read-only tools and shows what it found,
+        with the evidence.`,
+    replace: `        {ackQuestion
+          ? requireResource
+            ? "Choose a resource and describe what you want ACK Agent to investigate."
+            : "Ask ACK Agent a question, or pin a resource to give it a starting point."
+          : <>{requireResource ? "Choose a resource and describe what you want to investigate or change." : "Describe a problem, or ask whether something looks right."} {agentLabel}{" "}
+              investigates it with Radar’s read-only tools and shows what it found, with the evidence.</>}`,
+  },
+  {
+    file: 'web/src/components/diagnose/QuestionComposer.tsx',
+    find: `          maxLength={MAX_QUESTION_LENGTH}`,
+    replace: `          maxLength={maxLength}`,
+  },
+  {
+    file: 'web/src/components/diagnose/QuestionComposer.tsx',
+    find: 'content={`${picked.length} namespaces are selected; investigations start across the cluster past ${MAX_START_NAMESPACES}.`}',
+    replace: 'content={ackQuestion ? "ACK Agent accepts one starting namespace. Select one to narrow the scope." : `${picked.length} namespaces are selected; investigations start across the cluster past ${MAX_START_NAMESPACES}.`}',
+  },
+  {
+    file: 'web/src/components/diagnose/QuestionComposer.tsx',
+    find: `                    {tooMany ? \` (\${picked.length} selected)\` : ""}`,
+    replace: `                    {tooMany && !ackQuestion ? \` (\${picked.length} selected)\` : ""}`,
+  },
+  {
+    file: 'web/src/components/diagnose/QuestionComposer.tsx',
+    find: `          <span className="ml-auto flex items-center gap-1">
+            <span className="text-xs text-theme-text-tertiary">`,
+    replace: `          <span className="ml-auto flex items-center gap-1">
+            {!ackQuestion && <>
+            <span className="text-xs text-theme-text-tertiary">`,
+  },
+  {
+    file: 'web/src/components/diagnose/QuestionComposer.tsx',
+    find: `              ))}
+            </span>
+            <button
+              type="submit"`,
+    replace: `              ))}
+            </span>
+            </>}
+            <button
+              type="submit"`,
+  },
+  {
+    file: 'web/src/components/diagnose/QuestionComposer.tsx',
+    find: `            Questions can be up to {MAX_QUESTION_LENGTH} characters; this one
+            has {[...question].length}.`,
+    replace: `            {ackQuestion ? "Enter a question of up to 4000 UTF-8 bytes." : <>Questions can be up to {MAX_QUESTION_LENGTH} characters; this one has {questionLength}.</>}`,
+  },
+  {
+    file: 'web/src/components/diagnose/QuestionComposer.tsx',
+    find: `            inputRef={pickerInputRef}
+            onPick=`,
+    replace: `            inputRef={pickerInputRef}
+            ackQuestion={ackQuestion}
+            onPick=`,
+  },
+  {
+    file: 'web/src/components/diagnose/ResourcePicker.tsx',
+    find: `  onCancel,
+}: {
+  inputRef: React.RefObject<HTMLInputElement | null>;`,
+    replace: `  onCancel,
+  ackQuestion = false,
+}: {
+  ackQuestion?: boolean;
+  inputRef: React.RefObject<HTMLInputElement | null>;`,
+  },
+  {
+    file: 'web/src/components/diagnose/ResourcePicker.tsx',
+    find: `        Pinning starts the investigation at that resource, and lets you apply a
+        fix from it.`,
+    replace: `        {ackQuestion
+          ? "Pinning gives ACK Agent a resource to start with."
+          : "Pinning starts the investigation at that resource, and lets you apply a fix from it."}`,
+  },
+  {
+    file: 'web/src/components/diagnose/target.ts',
+    find: `export function formatInvestigationTitle(run: InvestigationOpening): string {
+  return`,
+    replace: `export function formatInvestigationTitle(run: InvestigationOpening & { agent?: string }): string {
+  if (run.agent === "ack-agent" && !run.kind && !run.name && !run.question) return "ACK Agent question";
+  return`,
+  },
+  {
+    file: 'web/src/components/diagnose/ActivityTurn.tsx',
+    find: `  resultSequence?: number;
+  explainAssessment?: number;`,
+    replace: `  resultSequence?: number;
+  ackOpeningQuestion?: string;
+  explainAssessment?: number;`,
+  },
+  {
+    file: 'web/src/components/diagnose/ActivityTurn.tsx',
+    find: `import { AIMarkdown, CopyButton } from "./AIMarkdown";`,
+    replace: `import { AIMarkdown, CopyButton } from "./AIMarkdown";
+import ReactMarkdown from "react-markdown";`,
+  },
+  {
+    file: 'web/src/components/diagnose/ActivityTurn.tsx',
+    find: `  openingQuestion,
+}: {
+  turn: Turn;`,
+    replace: `  openingQuestion,
+  ackReplyPreview,
+}: {
+  turn: Turn;
+  ackReplyPreview?: string;`,
+  },
+  {
+    file: 'web/src/components/diagnose/ActivityTurn.tsx',
+    find: `        ) : hideConclusion && hasResult ? (
+          assessment ? (`,
+    replace: `        ) : ackReplyPreview ? (
+          <AckReplyPreview text={ackReplyPreview} />
+        ) : hideConclusion && hasResult ? (
+          assessment ? (`,
+  },
+  {
+    file: 'web/src/components/diagnose/ActivityTurn.tsx',
+    find: `function RunningStatus({`,
+    replace: `function AckReplyPreview({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const contentId = useId();
+  const reveal = useDisclosureReveal<HTMLDivElement>();
+  return (
+    <div ref={reveal.elementRef} className="space-y-1.5">
+      {!expanded && (
+        <p className="line-clamp-2 text-xs leading-relaxed text-theme-text-secondary [overflow-wrap:anywhere]">
+          <ReactMarkdown allowedElements={[]} unwrapDisallowed>{text}</ReactMarkdown>
+        </p>
+      )}
+      <div id={contentId} hidden={!expanded}>
+        {expanded && <AIMarkdown className="text-xs leading-relaxed text-theme-text-secondary [overflow-wrap:anywhere]">{text}</AIMarkdown>}
+      </div>
+      <button
+        type="button"
+        aria-controls={contentId}
+        aria-expanded={expanded}
+        onClick={() => {
+          setExpanded(!expanded);
+          reveal.revealAfterToggle(!expanded);
+        }}
+        className="block text-[11px] font-medium text-theme-text-tertiary hover:text-accent-text"
+      >
+        {expanded ? "Show less" : "Show full reply"}
+      </button>
+      <p data-turn-assessment-pointer className="flex items-center gap-1.5 text-xs text-theme-text-tertiary">
+        <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden />
+        Reply shown in Findings
+      </p>
+    </div>
+  );
+}
+
+function RunningStatus({`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `                question: ev.question,
+                actor: ev.actor,`,
+    replace: `                question: ackInvestigation && prev.length === 0 ? undefined : ev.question,
+                ackOpeningQuestion: ackInvestigation && prev.length === 0 ? ev.question : undefined,
+                actor: ev.actor,`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `                            index === 0 && !turn.question
+                              ? run.question`,
+    replace: `                            index === 0 && !turn.question
+                              ? turn.ackOpeningQuestion ?? run.question`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `  const questionOnly = isQuestionOnly(run);`,
+    replace: `  const questionOnly = isQuestionOnly(run) || (ackInvestigation && !name);`,
   },
   {
     file: 'web/src/components/diagnose/LocalDiagnoseAction.tsx',
@@ -244,7 +580,8 @@ import { ACK_INVESTIGATION_AGENT, ackIssueReason } from '@gw/AckInvestigationDis
   {
     file: 'web/src/components/diagnose/InvestigationView.tsx',
     find: `export function InvestigationView({`,
-    replace: `import { ACK_INVESTIGATION_AGENT, ACK_INVESTIGATION_NOTICE, AckFollowupPreview } from '@gw/AckInvestigationDisclosure';
+    replace: `import { ACK_INVESTIGATION_AGENT, AckInputPanel, ackPageLanguage, type AckInputBatch } from '@gw/AckInvestigationDisclosure';
+import { resumeACKRun } from '../../api/diagnose';
 
 export function InvestigationView({`,
   },
@@ -258,7 +595,106 @@ export function InvestigationView({`,
     file: 'web/src/components/diagnose/InvestigationView.tsx',
     find: `  const [input, setInput] = useState("");`,
     replace: `  const [input, setInput] = useState("");
-  const [pendingACKQuestion, setPendingACKQuestion] = useState<string | null>(null);`,
+  const [ackInput, setACKInput] = useState<AckInputBatch | null>(null);
+  const [ackArchiveCanContinue, setACKArchiveCanContinue] = useState<boolean | null>(null);
+  const [ackStreamRevision, setACKStreamRevision] = useState(0);`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `    setGone(false);
+    setBusy(false);`,
+    replace: `    setGone(false);
+    setACKArchiveCanContinue(null);
+    setACKInput(null);
+    followupRequestSerial.current++;
+    setBusy(false);`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `  const canContinue = canContinueInvestigation(run, lastTurn?.status, gone);
+  const canStop = canStopInvestigation(run, busy, gone, lastTurn?.status);`,
+    replace: `  const waitingForACKInput = ackInput !== null || (run.status === 'awaiting_input' && !streamReady);
+  const canContinue = !waitingForACKInput && (ackArchiveCanContinue === null
+    ? canContinueInvestigation(run, lastTurn?.status, gone)
+    : ackArchiveCanContinue && !gone);
+  const canStop = !waitingForACKInput && ackArchiveCanContinue === null && canStopInvestigation(run, busy, gone, lastTurn?.status);`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `          case "thinking":
+            if (ev.token) {`,
+    replace: `          case "ack_input": {
+            if (!ackInvestigation) break;
+            flushReveal(live);
+            const batch = ev.ackInput ?? null;
+            setACKInput(batch);
+            streamInFlightRef.current = !batch;
+            if (batch) setNarrowPane("activity");
+            if (live) {
+              setBusy(!batch);
+              refreshRuns();
+            }
+            break;
+          }
+          case "thinking":
+            if (ev.token) {`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `          case "done": {
+            flushReveal(live); // the result can't wait on a reveal animation`,
+    replace: `          case "done": {
+            // ACK 的 thinking 增量是回复预览，不是独立的推理记录。
+            const replacesACKPreview = ackInvestigation && !!ev.diagnosis?.report?.trim();
+            if (replacesACKPreview) {
+              stopReveal();
+              revealBufRef.current = "";
+            } else {
+              flushReveal(live);
+            }`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `              ...investigationTurnWithTerminalEvent(t, ev, live),
+              resultSequence: sequence,`,
+    replace: `              ...investigationTurnWithTerminalEvent(t, ev, live),
+              ...(replacesACKPreview && { timeline: t.timeline.filter((item) => item.kind !== "thinking") }),
+              resultSequence: sequence,`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `  const turnRunning = lastTurn?.status === "running";`,
+    replace: `  const turnRunning = !waitingForACKInput && lastTurn?.status === "running";`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `      {canStop ? (
+        <button
+          type="button"
+          onClick={stop}`,
+    replace: `      {canAskQuestion && canContinue && ackFollowupTooLong && (
+        <p role="alert" className="mb-2 text-xs text-red-400">The message exceeds the 4000-byte limit.</p>
+      )}
+      {ackInput ? (
+        <AckInputPanel key={ackInput.id} batch={ackInput} target={formatInvestigationTarget(run)} disabled={!streamReady || gone}
+          onSend={(answers) => resumeACKRun(run.id, { batchId: ackInput.id, answers, ackLanguage: ackPageLanguage() })} />
+      ) : canStop ? (
+        <button
+          type="button"
+          onClick={stop}`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `      ) : run.status === "stopping" ? (
+        <div className="px-3 py-2 text-xs text-theme-text-secondary">`,
+    replace: `      ) : waitingForACKInput ? (
+        <div className="px-3 py-2 text-xs text-theme-text-secondary">Waiting for a response</div>
+      ) : ackArchiveCanContinue === false ? (
+        <div className="px-3 py-2 text-xs text-theme-text-secondary">
+          Restored ACK Agent history is read-only. Start a new investigation to continue.
+        </div>
+      ) : run.status === "stopping" ? (
+        <div className="px-3 py-2 text-xs text-theme-text-secondary">`,
   },
   {
     file: 'web/src/components/diagnose/InvestigationView.tsx',
@@ -289,7 +725,7 @@ export function InvestigationView({`,
     streamInFlightRef.current = false;
     setTurns([]);
     setInput("");
-    setPendingACKQuestion(null);
+    setACKInput(null);
     refreshRuns();
   };
   const updateTurns = (fn: (prev: Turn[]) => Turn[]) => {`,
@@ -300,44 +736,26 @@ export function InvestigationView({`,
     const q = input.trim();
     if (!q || interactionsBlocked) return;
     setInput("");`,
-    replace: `  const submitFollowup = () => {
+    replace: `  const ackFollowupTooLong = ackInvestigation && new TextEncoder().encode(input.trim()).length > 4000;
+  const submitFollowup = () => {
     const q = input.trim();
-    if (!q || interactionsBlocked) return;
-    if (ackInvestigation) {
-      setPendingACKQuestion(q);
-      return;
-    }
-    sendFollowup(q);
-  };
-  const sendFollowup = (q: string) => {
-    if (interactionsBlocked) return;
-    setPendingACKQuestion(null);
+    if (!q || interactionsBlocked || ackFollowupTooLong) return;
     setInput("");`,
   },
   {
     file: 'web/src/components/diagnose/InvestigationView.tsx',
     find: `    addTurn(run.id, { question: q }).catch((e) => {`,
-    replace: `    addTurn(run.id, { question: q, ...(ackInvestigation && { ackConfirmed: true }) }).catch((e) => {`,
+    replace: `    addTurn(run.id, { question: q, ...(ackInvestigation && { ackLanguage: ackPageLanguage() }) }).then(() => {
+      if (ackArchiveCanContinue === true && serial === followupRequestSerial.current) {
+        setStreamReady(false);
+        setACKStreamRevision((revision) => revision + 1);
+      }
+    }).catch((e) => {`,
   },
   {
     file: 'web/src/components/diagnose/InvestigationView.tsx',
-    find: `      ) : (
-        <div className="flex items-end gap-2">
-          <textarea
-            ref={composerRef}`,
-    replace: `      ) : pendingACKQuestion && canAskQuestion ? (
-        <AckFollowupPreview
-          question={pendingACKQuestion}
-          onSend={() => sendFollowup(pendingACKQuestion)}
-          onEdit={() => {
-            setPendingACKQuestion(null);
-            requestAnimationFrame(() => composerRef.current?.focus());
-          }}
-        />
-      ) : (
-        <div className="flex items-end gap-2">
-          <textarea
-            ref={composerRef}`,
+    find: `  }, [run.id]);`,
+    replace: `  }, [run.id, ackStreamRevision]);`,
   },
   {
     file: 'web/src/components/diagnose/InvestigationView.tsx',
@@ -350,22 +768,8 @@ export function InvestigationView({`,
   },
   {
     file: 'web/src/components/diagnose/InvestigationView.tsx',
-    find: `            aria-label="Send follow-up"`,
-    replace: `            aria-label={ackInvestigation ? "Preview follow-up" : "Send follow-up"}`,
-  },
-  {
-    file: 'web/src/components/diagnose/InvestigationView.tsx',
-    find: `      {example ? (
-        <div
-          data-investigation-example`,
-    replace: `      {ackInvestigation && (
-        <p className="border-b border-theme-border bg-theme-elevated px-3 py-2 text-xs text-theme-text-secondary">
-          {ACK_INVESTIGATION_NOTICE}
-        </p>
-      )}
-      {example ? (
-        <div
-          data-investigation-example`,
+    find: `            disabled={!input.trim() || interactionsBlocked}`,
+    replace: `            disabled={!input.trim() || interactionsBlocked || ackFollowupTooLong}`,
   },
   {
     file: 'web/src/components/diagnose/InvestigationView.tsx',
@@ -379,10 +783,62 @@ export function InvestigationView({`,
   },
   {
     file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `  const currentAssessmentIdx = assessmentIndexes.at(-1) ?? -1;
+  const initialAssessmentIdx = assessmentIndexes[0] ?? -1;`,
+    replace: `  const latestAssessmentIdx = assessmentIndexes.at(-1) ?? -1;
+  // ACK 的纯文本追问也更新「发现」，但不把它算作结构化评估。
+  const currentAssessmentIdx = ackInvestigation
+    ? turns.reduce((latest, turn, index) => (
+        index > latest && turn.status === "done" && turn.question &&
+        !turn.apply && !turn.explainAssessment && turn.diagnosis?.report?.trim()
+          ? index
+          : latest
+      ), latestAssessmentIdx)
+    : latestAssessmentIdx;
+  const earlierAssessmentCount = assessmentIndexes.filter((index) => index < currentAssessmentIdx).length;
+  const initialAssessmentIdx = assessmentIndexes[0] ?? -1;`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `                          hideConclusion={index === currentAssessmentIdx}`,
+    replace: `                          hideConclusion={index === currentAssessmentIdx && assessmentIndexes.includes(index)}
+                          ackReplyPreview={ackInvestigation && index === currentAssessmentIdx ? turn.diagnosis?.report?.trim() : undefined}`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `                        {showSidePanes &&
+                        index === currentAssessmentIdx &&
+                        turn.timeline.length === 0 ? (`,
+    replace: `                        {showSidePanes && !ackInvestigation &&
+                        index === currentAssessmentIdx &&
+                        turn.timeline.length === 0 ? (`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `                    {hasMultipleAssessments ? (
+                      <button
+                        type="button"
+                        data-investigation-earlier-assessments`,
+    replace: `                    {earlierAssessmentCount > 0 ? (
+                      <button
+                        type="button"
+                        data-investigation-earlier-assessments`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `                        {assessmentIndexes.length - 1 === 1
+                          ? "1 earlier assessment"
+                          : \`\${assessmentIndexes.length - 1} earlier assessments\`}`,
+    replace: `                        {earlierAssessmentCount === 1
+                          ? "1 earlier assessment"
+                          : \`\${earlierAssessmentCount} earlier assessments\`}`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
     find: `                          section="conclusion"
                           animate={currentAssessment.animateResult !== false}`,
     replace: `                          section="conclusion"
-                          followup={ackInvestigation}
+                          followup={ackInvestigation && !storyShape}
                           animate={currentAssessment.animateResult !== false}`,
   },
   {
@@ -391,8 +847,8 @@ export function InvestigationView({`,
                             : assessmentNeedsCurrentStateVerification
                             ? "Assessment before apply"`,
     replace: `                            ? "Earlier assessment"
-                            : ackInvestigation
-                            ? "ACK Agent guidance (not verified)"
+                            : ackInvestigation && !storyShape
+                            ? "ACK Agent guidance"
                             : assessmentNeedsCurrentStateVerification
                             ? "Assessment before apply"`,
   },
@@ -400,8 +856,31 @@ export function InvestigationView({`,
     file: 'web/src/components/diagnose/InvestigationView.tsx',
     find: `                  <InvestigationEvidencePane
                     projection={projection}`,
-    replace: `                  {!ackInvestigation && <InvestigationEvidencePane
+    replace: `                  {(!ackInvestigation || storyShape) && <InvestigationEvidencePane
                     projection={projection}`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationView.tsx',
+    find: `                            evidence: currentAssessment.diagnosis.evidence,
+                          }`,
+    replace: `                            evidence: currentAssessment.diagnosis.evidence,
+                            ackGuidance: ackInvestigation,
+                          }`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationEvidencePane.tsx',
+    find: `  story?: {
+    summary?: string;`,
+    replace: `  story?: {
+    ackGuidance?: boolean;
+    summary?: string;`,
+  },
+  {
+    file: 'web/src/components/diagnose/InvestigationEvidencePane.tsx',
+    find: `            totalCount={capturedTotal}
+            keepWhenEmpty`,
+    replace: `            totalCount={capturedTotal}
+            keepWhenEmpty={!story?.ackGuidance}`,
   },
   {
     file: 'web/src/components/diagnose/InvestigationView.tsx',
@@ -413,7 +892,7 @@ export function InvestigationView({`,
   {
     file: 'web/src/components/diagnose/InvestigationView.tsx',
     find: `                  Current assessment, evidence, and next steps`,
-    replace: `                  {ackInvestigation ? "ACK Agent guidance (not verified)" : "Current assessment, evidence, and next steps"}`,
+    replace: `                  {ackInvestigation ? "ACK Agent guidance" : "Current assessment, evidence, and next steps"}`,
   },
   // ── Helm Catalog：管理当前集群的共享仓库 ──
   {

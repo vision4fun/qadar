@@ -21,8 +21,8 @@
     "AcrScope": {
       "Type": "String",
       "Label": "ACR 授权范围",
-      "Description": "disabled：不授权；selected：仅指定实例，可添加多条；all：当前账号所有地域的 ACR 实例，仅目录查询，不含拉取、推送和删除。",
-      "Default": "disabled",
+      "Description": "disabled：不授权；selected：仅指定实例，可添加多条；all：当前账号所有地域的 ACR 实例，仅目录查询，不含拉取、推送和删除。默认 all。",
+      "Default": "all",
       "AllowedValues": ["disabled", "selected", "all"]
     },
     "AcrInstances": {
@@ -50,14 +50,14 @@
     "EnableAckAgent": {
       "Type": "Boolean",
       "Label": "ACK Agent（账号范围）",
-      "Description": "cs:InvokeAgent 不支持按集群 ID 限制。",
-      "Default": false
+      "Description": "允许发起 ACK Agent 调查和读取历史正文（cs:InvokeAgent、cs:DescribeSessionMessages）。仅覆盖 Chat 问答类权限，不含任何集群资源读写或运维操作权限。默认开启。",
+      "Default": true
     },
     "EnablePrometheusV2": {
       "Type": "Boolean",
       "Label": "Prometheus V2 指标读取（账号范围）",
-      "Description": "开启后附加 AliyunPrometheusMetricReadAccess。该系统策略的 Resource 为 *，不限制实例；关闭则不附加该策略。",
-      "Default": false
+      "Description": "开启后附加 AliyunPrometheusMetricReadAccess。该系统策略的 Resource 为 *，不限制实例；关闭则不附加该策略。默认开启；有实例隔离要求时请关闭。",
+      "Default": true
     }
   },
   "Rules": {
@@ -123,7 +123,7 @@
               ]}, []]},
               {"Fn::If": ["UseAckAgent", [{
                 "Effect": "Allow",
-                "Action": ["cs:InvokeAgent"],
+                "Action": ["cs:InvokeAgent", "cs:DescribeSessionMessages"],
                 "Resource": ["*"]
               }], []]}
             ]

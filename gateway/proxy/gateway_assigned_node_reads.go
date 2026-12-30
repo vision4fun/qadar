@@ -301,9 +301,13 @@ func (g *gateway) serveAssignedNodeRead(w http.ResponseWriter, r *http.Request, 
 
 type assignedTopNode struct {
 	k8score.TopNodeMetrics
-	PodCount      *int   `json:"podCount,omitempty"`
-	CPURequest    *int64 `json:"cpuRequest,omitempty"`
-	MemoryRequest *int64 `json:"memoryRequest,omitempty"`
+	PodCount            *int   `json:"podCount,omitempty"`
+	CPURequest          *int64 `json:"cpuRequest,omitempty"`
+	MemoryRequest       *int64 `json:"memoryRequest,omitempty"`
+	CPULimit            *int64 `json:"cpuLimit,omitempty"`
+	MemoryLimit         *int64 `json:"memoryLimit,omitempty"`
+	CPUUnlimitedPods    *int   `json:"cpuUnlimitedPods,omitempty"`
+	MemoryUnlimitedPods *int   `json:"memoryUnlimitedPods,omitempty"`
 }
 
 type assignedTopNodesResponse struct {
@@ -346,6 +350,9 @@ func assignedTopNodes(nodes []*corev1.Node, pods []*corev1.Pod, usage map[string
 			}
 			cpu, memory := on.CPU.MilliValue()*1_000_000, on.Memory.Value()
 			row.PodCount, row.CPURequest, row.MemoryRequest = &on.Pods, &cpu, &memory
+			cpuLimit, memoryLimit := on.CPULimit.MilliValue()*1_000_000, on.MemoryLimit.Value()
+			row.CPULimit, row.MemoryLimit = &cpuLimit, &memoryLimit
+			row.CPUUnlimitedPods, row.MemoryUnlimitedPods = &on.CPUUnlimited, &on.MemoryUnlimited
 		}
 		rows = append(rows, row)
 	}
@@ -418,7 +425,18 @@ func assignedNodeAllocated(n *corev1.Node, pods []*corev1.Pod, certainty capacit
 	if certainty != capacityapi.CertaintyUnknown {
 		requests, _ := capacity.AccountNodeScheduledRequests(n.Name, pods)
 		vector := capacity.ResourceVector(requests)
+		on := capacity.AccountScheduledByNode(pods)[n.Name]
+		if on == nil {
+			on = &capacity.NodeScheduled{}
+		}
+		limits := capacity.ResourceVector(corev1.ResourceList{
+			corev1.ResourceCPU: on.CPULimit, corev1.ResourceMemory: on.MemoryLimit,
+		})
 		resp.Requests = &vector
+		resp.Limits = &limits
+		resp.UnlimitedPods = map[string]int{
+			string(corev1.ResourceCPU): on.CPUUnlimited, string(corev1.ResourceMemory): on.MemoryUnlimited,
+		}
 	}
 	if certainty == capacityapi.CertaintyExact {
 		resp.PodCoverage.Status, resp.PodCoverage.Read = resourceapi.CoverageComplete, &scope

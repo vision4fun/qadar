@@ -915,22 +915,24 @@ DELETE /api/tokens/<id>         # 吊销任意用户令牌（仅超管）
 
 #### 推荐：通过 ROS 创建并授权（无需 CLI）
 
-1. 使用有权创建 ROS 资源栈、创建 RAM 用户和策略并授权的管理员身份登录目标阿里云账号。打开部署方提供的「在阿里云创建 Radar RAM 用户」链接；若尚未发布链接，可在 [ROS 控制台](https://ros.console.aliyun.com/cn-hangzhou/stacks/create?templateType=text)选择「输入模板」，导入 [Radar RAM 授权模板 v2](radar-ram-v2.ros.json) 的内容。
-2. 确认当前阿里云账号和专用 RAM 用户名（默认 `radar-gateway`，新建时若已占用则改用新名称），按需选择功能和范围，核对下表后提交创建：
-   - **ACR 企业版**：`disabled` 不授权；`selected` 指定实例，点「新增」逐条填写实例地域和实例 ID，支持跨地域，最多 20 条，不能为空或含通配符；`all` 授予当前账号所有地域的 ACR 实例查询权限。账号 ID 由 ROS 获取。若会在 Radar 手填仓库域名，可勾选对应选项省去 `cr:GetInstanceEndpoint`。这些选项只改变 RAM 权限，Radar 镜像选择器仍连接配置的一个实例。
-   - **Prometheus V2**：默认关闭。打开「Prometheus V2 指标读取（账号范围）」开关会附加读取系统策略，不限制实例。有实例隔离要求时请保持关闭；指定某个查询 URL 或改用另一对同样绑定全量策略的 AK/SK 都不会收窄云端权限。
-   - **ACK Agent**：按需启用，权限为账号范围。
+1. 使用有权创建 ROS 资源栈、创建 RAM 用户和策略并授权的管理员身份登录目标阿里云账号。打开「在阿里云创建 Radar RAM 用户」一键链接（见下方「发布一键授权入口」；网关尚未纳管任何集群时，集群管理页与 Settings → Multi-Cluster 的空态提示也会给出该链接）；也可在 [ROS 控制台](https://ros.console.aliyun.com/cn-hangzhou/stacks/create?templateType=text)选择「输入模板」，导入 [Radar RAM 授权模板 v2](radar-ram-v2.ros.json) 的内容。
+2. 确认当前阿里云账号和专用 RAM 用户名（默认 `radar-gateway`，新建时若已占用则改用新名称）。模板默认启用全部三项功能（ACR 范围默认 `all`），按需收窄功能和范围，核对下表后提交创建：
+   - **ACR 企业版**：默认 `all`。`disabled` 不授权；`selected` 指定实例，点「新增」逐条填写实例地域和实例 ID，支持跨地域，最多 20 条，不能为空或含通配符；`all` 授予当前账号所有地域的 ACR 实例查询权限。账号 ID 由 ROS 获取。若会在 Radar 手填仓库域名，可勾选对应选项省去 `cr:GetInstanceEndpoint`。这些选项只改变 RAM 权限，Radar 镜像选择器仍连接配置的一个实例。
+   - **Prometheus V2**：默认开启。打开「Prometheus V2 指标读取（账号范围）」开关会附加读取系统策略，不限制实例。有实例隔离要求时请关闭；指定某个查询 URL 或改用另一对同样绑定全量策略的 AK/SK 都不会收窄云端权限。
+   - **ACK Agent**：默认开启，权限为账号范围，仅覆盖 Chat 问答（发起调查与读取历史），不含集群资源读写或运维操作权限。
 3. 资源栈创建成功后，从「输出」查看 RAM 用户名。到 RAM 控制台为该用户[创建一对 AccessKey](https://help.aliyun.com/zh/ram/user-guide/create-an-accesskey-pair)，立即将 Secret 存入部署用的密钥管理系统，再[配置网关环境变量](#配置环境变量和连接)。模板不会开通该用户的控制台登录，不会生成或输出 AK/SK，也不会创建 ACR 实例或其他业务资源。
 
 后续通过更新原 ROS 资源栈调整授权范围，不要删除仍在使用的授权栈。已使用 [v1 模板](radar-ram-v1.ros.json) 的资源栈不会自动升级。若要切换到 v2，在原资源栈上替换模板并保留原 RAM 用户名；将原 ACR 地域和实例 ID 作为 `selected` 的第一条，保持域名选项和 ACK Agent 设置；Prometheus V2 开关沿用原授权选择；只有确需账号范围读取时才打开。确认变更预览没有替换 RAM 用户、没有意外扩大或撤销授权，再提交。
 
-**部署方：发布一键授权入口（一次性）**
+**发布一键授权入口**
 
-不需要在 ROS 中预先注册模板。把模板放到 ROS 可读取的固定版本 OSS 对象或 HTTPS 地址（不要覆盖旧版本），再将 URL 编码后的地址放入 `templateUrl`。示例使用 `oss://your-bucket/radar/radar-ram-v2.ros.json?RegionId=cn-hangzhou`；请替换为实际 Bucket、对象和地域，并用目标账号验证能加载模板。链接不会为私有对象授予读权限；使用 OSS 的 HTTPS 对象 URL 时，按[跨域配置指引](https://help.aliyun.com/zh/ros/user-guide/configure-cors-for-a-template)设置访问。链接只打开预填页面，不会代为提交，也不应包含任何凭据。
+不需要在 ROS 中预先注册模板。当前发布的一键链接使用本仓库 main 分支的模板文件 `https://raw.githubusercontent.com/vision4fun/qadar/refs/heads/main/docs/radar-ram-v2.ros.json`，URL 编码后放入 `templateUrl`；网关尚未纳管任何集群时，集群管理页（`/clusters`）与 Settings → Multi-Cluster 的空态提示也内置同款链接。链接只打开预填页面，不会代为提交，也不包含任何凭据。
 
 ```text
-https://ros.console.aliyun.com/cn-hangzhou/stacks/create?templateType=url&templateUrl=oss%3A%2F%2Fyour-bucket%2Fradar%2Fradar-ram-v2.ros.json%3FRegionId%3Dcn-hangzhou&step=1&stackNamePrefix=radar-ram&disableRollback=false
+https://ros.console.aliyun.com/cn-hangzhou/stacks/create?templateType=url&templateUrl=https%3A%2F%2Fraw.githubusercontent.com%2Fvision4fun%2Fqadar%2Frefs%2Fheads%2Fmain%2Fdocs%2Fradar-ram-v2.ros.json&step=1&stackNamePrefix=radar-ram&disableRollback=false
 ```
+
+自行发布时，把模板放到 ROS 可读取的固定版本 OSS 对象或 HTTPS 地址（不要覆盖旧版本），再将 URL 编码后的地址放入 `templateUrl`，并用目标账号验证能加载模板。链接不会为私有对象授予读权限；使用 OSS 的 HTTPS 对象 URL 时，按[跨域配置指引](https://help.aliyun.com/zh/ros/user-guide/configure-cors-for-a-template)设置访问。
 
 #### 备选：在 RAM 控制台手动创建并授权
 
@@ -941,7 +943,7 @@ https://ros.console.aliyun.com/cn-hangzhou/stacks/create?templateType=url&templa
 | 集成 | 网关需要的权限 |
 | --- | --- |
 | [ACR 企业版](https://help.aliyun.com/zh/acr/user-guide/ram-authorization-information) | `cr:ListNamespace`、`cr:ListRepository`、`cr:ListRepositoryTag`；未手填仓库域名时另需 `cr:GetInstanceEndpoint`。不需要镜像拉取令牌、推送或删除权限。 |
-| [ACK Agent](https://help.aliyun.com/zh/ack/ack-agent/developer-reference/intelligent-dialogue-task-api-ref) | `cs:InvokeAgent`。该动作的 `Resource` 必须是 `*`，不能按集群 ID 限制；不需要另授 `AliyunCSAgentUserAccess`。 |
+| [ACK Agent](https://help.aliyun.com/zh/ack/ack-agent/developer-reference/intelligent-dialogue-task-api-ref) | `cs:InvokeAgent` 用于发起和追问，`cs:DescribeSessionMessages` 用于重启后回看正文，并核对已完成的调查能否在原会话继续追问。使用 `Resource: "*"`；已有自定义策略需补上历史读取动作，不需要另授 `AliyunCSAgentUserAccess`。 |
 | [Prometheus V2](https://help.aliyun.com/zh/cms/cloudmonitor-2-0/http-api-address-instructions-1) | 按需附加系统策略 `AliyunPrometheusMetricReadAccess`（`Resource: "*"`，不限制实例，包含相关 CMS 和 SLS 读取动作）。模板不提供尚未验证的实例级 HTTP 查询授权。V1 实例 Token 不使用全局 AK/SK。 |
 
 ```json
@@ -960,7 +962,7 @@ https://ros.console.aliyun.com/cn-hangzhou/stacks/create?templateType=url&templa
     },
     {
       "Effect": "Allow",
-      "Action": "cs:InvokeAgent",
+      "Action": ["cs:InvokeAgent", "cs:DescribeSessionMessages"],
       "Resource": "*"
     }
   ]
@@ -980,8 +982,14 @@ https://ros.console.aliyun.com/cn-hangzhou/stacks/create?templateType=url&templa
    | 设置页 | 使用全局凭据 | 独立覆盖 |
    | --- | --- | --- |
    | Settings → Image registry | 填 ACR 地域、企业版实例 ID，鉴权模式选择「全局阿里云 AccessKey」。先测试再保存；试连只查命名空间，保存后再在镜像选择器里验证仓库和 Tag。 | 选择「独立 AccessKey（AK/SK）」并填写凭据。仅 AK ID 未变时可留空沿用已存 Secret。 |
-   | Settings → ACK Agent | 选择纳管集群，填 ACK 地域和集群 ID，鉴权模式选择「全局阿里云 AccessKey」，测试后保存。 | 选择「独立 AccessKey（AK/SK）」；凭据填写规则与 ACR 相同。 |
+   | Settings → ACK Agent | 选择纳管集群，填写 ACK/ACS 集群ID（若已根据 kubeconfig 的 context 推测预填，请先核对）。地域固定为 `cn-hangzhou`，无需填写。鉴权模式选择「全局阿里云 AccessKey」，测试后保存。 | 选择「独立 AccessKey（AK/SK）」；凭据填写规则与 ACR 相同。 |
    | Settings → Multi-Cluster → 纳管或编辑集群 | 关闭 Prometheus 自动发现，填写官方 HTTPS 查询根地址，选择 `Global Aliyun AccessKey`（全局阿里云 AccessKey）。 | 改选 `Aliyun AccessKey (AK/SK)` 并填写独立的一对密钥，或用 `Custom header` 配置实例 Token/独立请求头。 |
+
+ACK Agent 的对话模式按纳管集群保存，默认 **Chat**。**Agent** 模式只对网关超管开放；即使集群配置为 Agent，普通成员（`view` 和 `ops`）也只能使用 Chat，网关不会发送 ACK 集群上下文。普通成员仍可从「AI 分析」首页主动提问，或从有权读取的资源发起分析。超管在 Agent 模式下可固定资源、指定起始命名空间，或不指定范围；不固定资源的问答不能批准工具写操作。
+
+问题正文放在 `messages` 中。Agent 请求由网关注入已保存的 ACK/ACS 集群 ID；从问答框发起时，选定的 `namespace` 或固定资源的 `kind`、`namespace`、`name` 随 `forwardedProps.ackContext` 发送。从资源或问题列表直接发起的旧入口仍只在 `ackContext` 中传集群 ID。ACK 上下文仅用于定位，不限制云端凭据的访问权限。切换集群模式后，旧调查仍可在权限允许时查看，但不能用另一模式继续追问。普通成员的 Chat 会话不受集群模式切换影响；已有的 Agent 调查及其续聊、应答仍要求超管身份。首次分析、追问和试连的回复语言跟随当前页面的中英文选择，不按集群保存。试连始终使用 Chat，不检查 Agent 的集群访问权限。
+
+当 ACK Agent 等待用户补充信息或审批工具调用时，调查面板会显示整批待应答事项。提交后由网关在原会话中调用 ACK `resume`，不算普通追问。Radar 不自动批准，也不执行或核验云端操作。补充信息及拒绝仍沿用调查发起人和资源读取校验；只有网关超管能在 Agent 模式下明确批准具有工具、说明且目标与原调查一致的操作，双人审批生产集群不支持通过该入口批准。待应答事项只在实时网关中保留，刷新页面可以重开；网关重启、缓存过期或待应答过期后不能恢复该中断，历史仍按原规则回读。
 
 ACR 和 ACK Agent 从独立凭据切换到全局凭据时，测试只使用当前选择，不修改已有配置；保存后才清除已存的独立凭据。
 

@@ -13,6 +13,7 @@
     try { return localStorage.getItem(LANG_KEY) === 'en' ? 'en' : 'zh' } catch (e) { return 'zh' }
   }
   var lang = readLang()
+  document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
 
   var dict = window.__RADAR_ZH_DICT || {}
   // 带计数/变量的短语：[正则源, 替换串]，精确匹配未命中时尝试。

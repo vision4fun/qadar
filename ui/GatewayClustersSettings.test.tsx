@@ -191,6 +191,23 @@ describe('GatewayClustersSettings', () => {
     expect(container.textContent).toContain("Can't reach the gateway's cluster list")
   })
 
+  // First-launch empty state suggests the one-click ROS entry that creates
+  // the RAM user behind the global Aliyun AccessKey; gone once clusters exist.
+  it('offers the ROS one-click RAM setup link only while no cluster is managed', async () => {
+    stubFetch([])
+    await render()
+    expect(container.textContent).toContain('No clusters yet — adopt one below.')
+    const link = [...container.querySelectorAll('a')].find((a) => a.textContent === 'Create the Radar RAM user via ROS')
+    expect(link?.getAttribute('href')).toContain('templateUrl=https%3A%2F%2Fraw.githubusercontent.com%2Fvision4fun%2Fqadar%2Frefs%2Fheads%2Fmain%2Fdocs%2Fradar-ram-v2.ros.json')
+    expect(link?.getAttribute('target')).toBe('_blank')
+  })
+
+  it('hides the ROS setup hint once a cluster is managed', async () => {
+    stubFetch()
+    await render()
+    expect(container.textContent).not.toContain('Create the Radar RAM user via ROS')
+  })
+
   it('adopts a cluster with name, kubeconfig and context', async () => {
     stubFetch()
     await render()
